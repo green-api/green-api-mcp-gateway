@@ -1,0 +1,20 @@
+{
+  "name": "green-api",
+  "displayName": "WhatsApp by GREEN-API",
+  "version": "1.0.0",
+  "description": "Send and read WhatsApp messages, files, polls and voice calls, manage groups and contacts, and link a WhatsApp number by QR code through GREEN-API.",
+  "author": {
+    "name": "GREEN-API",
+    "email": "service@greenapi.com",
+    "url": "https://green-api.com/en"
+  },
+  "homepage": "https://green-api.com/en/docs/integration/mcp/",
+  "repository": "https://github.com/green-api/green-api-mcp-gateway",
+  "license": "MIT",
+  "keywords": ["whatsapp", "green-api", "messaging", "groups", "calls"],
+  "icon": "./internal/infrastructure/templates/greenapi.png",
+  "documentationUrl": "https://green-api.com/en/docs/integration/mcp/",
+  "supportUrl": "https://green-api.com/en/contacts",
+  "privacyPolicyUrl": "https://green-api.com/en/privacy-policy",
+  "termsOfServiceUrl": "https://green-api.com/en/user-agreement"
+}

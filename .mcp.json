@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "green-api": {
+      "type": "http",
+      "url": "https://mcp.green-api.com/mcp"
+    }
+  }
+}
