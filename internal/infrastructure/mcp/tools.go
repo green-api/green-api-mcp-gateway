@@ -12,7 +12,9 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -67,10 +69,19 @@ func partnerDo(ctx context.Context, method, url string, body any) ([]byte, error
 func registerTools(s *Server) {
 	// ── Session Auth ─────────────────────────────────────────────────────────
 
+	if s.userInstances != nil {
+		registerUserInstanceTools(s)
+	} else {
+		registerSessionTools(s)
+	}
+	registerAPITools(s)
+}
+
+func registerSessionTools(s *Server) {
 	// whatsapp_connect
 	s.addTool(
 		mcp.NewTool("whatsapp_connect",
-			mcp.WithDescription("Connect a WhatsApp instance. Call this before using other tools. Validates credentials via getStateInstance."),
+			mcp.WithDescription("Connect a WhatsApp instance with its API token. Not needed when signed in through OAuth: the signed-in instance is used. Validates credentials via getStateInstance."),
 			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID (from console.green-api.com)")),
 			mcp.WithString("api_token", mcp.Required(), mcp.Description("Instance API token")),
 			mcp.WithString("api_url", mcp.Description("API URL (defaults to https://api.green-api.com)")),
@@ -79,6 +90,16 @@ func registerTools(s *Server) {
 			instanceID, err := resolveInstanceID(ctx, req)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if signedIn, ok := infrastructure.GetCredentialsFromContext(ctx); ok {
+				if signedIn.InstanceID != instanceID {
+					return mcp.NewToolResultError(fmt.Sprintf("This session is signed in to instance %d. To use instance %d, sign in with it instead.", signedIn.InstanceID, instanceID)), nil
+				}
+				result, err := s.client.GetMethod(ctx, instanceID, domain.MethodGetStateInstance)
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("Connection failed: %s", err.Error())), nil
+				}
+				return mcp.NewToolResultText(fmt.Sprintf(`{"connected": true, "instance_id": %d, "state": %s}`, instanceID, string(result))), nil
 			}
 			apiToken, err := req.RequireString("api_token")
 			if err != nil {
@@ -117,18 +138,23 @@ func registerTools(s *Server) {
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
+			if _, ok := infrastructure.GetCredentialsFromContext(ctx); ok {
+				return mcp.NewToolResultError("This session is bound to the instance it signed in with. To disconnect, remove the connector in your MCP client."), nil
+			}
 			s.credentials.RemoveInstance(instanceID)
 			return mcp.NewToolResultText(fmt.Sprintf(`{"disconnected": true, "instance_id": %d}`, instanceID)), nil
 		}),
 	)
+}
 
+func registerAPITools(s *Server) {
 	// ── Messaging ────────────────────────────────────────────────────────────
 
 	// whatsapp_send_message
 	s.addTool(
 		mcp.NewTool("whatsapp_send_message",
 			mcp.WithDescription("Send a text message via WhatsApp"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID (79001234567@c.us or 120363XXX@g.us)")),
 			mcp.WithString("message", mcp.Required(), mcp.Description("Message text")),
 			mcp.WithString("quoted_message_id", mcp.Description("ID of the message to quote (optional)")),
@@ -167,7 +193,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_send_file",
 			mcp.WithDescription("Send a file by URL"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithString("url", mcp.Required(), mcp.Description("File URL")),
 			mcp.WithString("file_name", mcp.Description("File name")),
@@ -205,7 +231,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_upload_file",
 			mcp.WithDescription("Upload a file to GREEN-API storage and return its URL. Use the returned URL with whatsapp_send_file."),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("file_base64", mcp.Required(), mcp.Description("File contents encoded as base64")),
 			mcp.WithString("filename", mcp.Required(), mcp.Description("File name with extension (e.g. photo.jpg)")),
 		),
@@ -240,7 +266,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_send_file_by_upload",
 			mcp.WithDescription("Send a file directly to a chat via multipart upload (no separate URL step)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID (79001234567@c.us or 120363XXX@g.us)")),
 			mcp.WithString("file_base64", mcp.Required(), mcp.Description("File contents encoded as base64")),
 			mcp.WithString("filename", mcp.Required(), mcp.Description("File name with extension (e.g. photo.jpg)")),
@@ -282,7 +308,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_send_location",
 			mcp.WithDescription("Send a location"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithNumber("latitude", mcp.Required(), mcp.Description("Latitude")),
 			mcp.WithNumber("longitude", mcp.Required(), mcp.Description("Longitude")),
@@ -326,7 +352,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_send_contact",
 			mcp.WithDescription("Send a contact card via WhatsApp"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithNumber("phone_number", mcp.Required(), mcp.Description("Contact phone number")),
 			mcp.WithString("first_name", mcp.Description("Contact first name")),
@@ -368,7 +394,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_send_poll",
 			mcp.WithDescription("Send a poll via WhatsApp"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithString("message", mcp.Required(), mcp.Description("Poll question")),
 			mcp.WithArray("options", mcp.Required(), mcp.Description("Answer options (strings)"), mcp.WithStringItems()),
@@ -414,7 +440,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_forward_messages",
 			mcp.WithDescription("Forward messages to another chat"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Destination chat ID")),
 			mcp.WithString("chat_id_from", mcp.Required(), mcp.Description("Source chat ID")),
 			mcp.WithArray("messages", mcp.Required(), mcp.Description("Message IDs to forward"), mcp.WithStringItems()),
@@ -454,7 +480,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_edit_message",
 			mcp.WithDescription("Edit a previously sent message"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithString("id_message", mcp.Required(), mcp.Description("ID of the message to edit")),
 			mcp.WithString("message", mcp.Required(), mcp.Description("New message text")),
@@ -494,7 +520,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_delete_message",
 			mcp.WithDescription("Delete a message"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithString("id_message", mcp.Required(), mcp.Description("ID of the message to delete")),
 		),
@@ -528,7 +554,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_state",
 			mcp.WithDescription("Get instance state (authorized, notAuthorized, blocked, sleepMode)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -547,7 +573,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_settings",
 			mcp.WithDescription("Get instance settings"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -566,7 +592,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_set_settings",
 			mcp.WithDescription("Update instance settings (webhooks, proxy, etc.)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("webhook_url", mcp.Description("URL for incoming webhooks")),
 			mcp.WithString("webhook_url_token", mcp.Description("Token for the webhook URL")),
 			mcp.WithBoolean("outgoing_webhook", mcp.Description("Enable outgoing message webhook")),
@@ -626,8 +652,8 @@ func registerTools(s *Server) {
 	// whatsapp_get_qr
 	s.addTool(
 		mcp.NewTool("whatsapp_get_qr",
-			mcp.WithDescription("Get the QR code for instance authorization"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithDescription("Get the QR code for instance authorization. The result contains the QR as an image and a qrLink URL to an official GREEN-API page with a full-size auto-refreshing QR code. Always include the qrLink in your response as a clickable markdown link so the user can open it in the browser and scan comfortably."),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -643,11 +669,22 @@ func registerTools(s *Server) {
 				return mcp.NewToolResultText(string(raw)), nil
 			}
 			if qr.Type == "qrCode" {
-				small, err := resizeQR(qr.Message, 150)
+				small, err := normalizeQR(qr.Message)
 				if err != nil {
-					small = qr.Message // fallback to original
+					small = qr.Message
 				}
-				res := mcp.NewToolResultImage("Scan this QR code to authorize the instance", small, "image/png")
+				text := "Scan this QR code to authorize the instance"
+				if os.Getenv("GREEN_API_QR_UNICODE") == "1" {
+					if unicode, uerr := pngToUnicode(qr.Message); uerr == nil {
+						text += "\n```\n" + unicode + "\n```"
+					}
+				}
+				res := &mcp.CallToolResult{
+					Content: []mcp.Content{
+						mcp.ImageContent{Type: "image", Data: small, MIMEType: "image/png"},
+						mcp.TextContent{Type: "text", Text: text},
+					},
+				}
 				res.Meta = qrToolResultMeta(small, "image/png")
 				res.StructuredContent = map[string]any{"type": "qrCode", "message": small, "mimeType": "image/png"}
 				return res, nil
@@ -663,7 +700,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_check_whatsapp",
 			mcp.WithDescription("Check whether a phone number has a WhatsApp account"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithNumber("phone_number", mcp.Required(), mcp.Description("Phone number to check")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -691,7 +728,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_contacts",
 			mcp.WithDescription("Get the contact list"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -712,7 +749,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_contact_info",
 			mcp.WithDescription("Get information about a contact or group"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Contact or group ID")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -740,7 +777,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_receive_notification",
 			mcp.WithDescription("Get one notification from the queue (manual polling)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -759,7 +796,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_create_group",
 			mcp.WithDescription("Create a WhatsApp group"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_name", mcp.Required(), mcp.Description("Group name")),
 			mcp.WithArray("chat_ids", mcp.Required(), mcp.Description("Participant list (chat IDs, e.g. 79001234567@c.us)"), mcp.WithStringItems()),
 		),
@@ -797,7 +834,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_group_data",
 			mcp.WithDescription("Get group data (members, name, invite link)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_id", mcp.Required(), mcp.Description("Group ID (e.g. 120363XXX@g.us)")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -826,7 +863,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_add_group_participant",
 			mcp.WithDescription("Add a participant to a WhatsApp group"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_id", mcp.Required(), mcp.Description("Group ID")),
 			mcp.WithString("participant_chat_id", mcp.Required(), mcp.Description("Participant chat ID (79001234567@c.us)")),
 		),
@@ -860,7 +897,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_remove_group_participant",
 			mcp.WithDescription("Remove a participant from a WhatsApp group"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_id", mcp.Required(), mcp.Description("Group ID")),
 			mcp.WithString("participant_chat_id", mcp.Required(), mcp.Description("Participant chat ID (79001234567@c.us)")),
 		),
@@ -896,7 +933,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_reboot",
 			mcp.WithDescription("Reboot the WhatsApp instance"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -918,7 +955,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_logout",
 			mcp.WithDescription("Log out the WhatsApp instance"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -940,7 +977,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_authorization_code",
 			mcp.WithDescription("Get an authorization code for sign-in by phone number"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("phone_number", mcp.Required(), mcp.Description("Phone number (e.g. 79001234567)")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -976,7 +1013,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_wa_settings",
 			mcp.WithDescription("Get WhatsApp account settings (name, description, etc.)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			instanceID, err := resolveInstanceID(ctx, req)
@@ -997,7 +1034,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_chat_history",
 			mcp.WithDescription("Get chat message history. Use a small 'count' (default 50, max 100) to keep responses focused."),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID (79001234567@c.us or 120363XXX@g.us)")),
 			mcp.WithNumber("count", mcp.Description("Number of messages (default 50, max 100)")),
 		),
@@ -1030,7 +1067,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_message",
 			mcp.WithDescription("Get a message by ID"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithString("id_message", mcp.Required(), mcp.Description("Message ID")),
 		),
@@ -1060,7 +1097,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_last_incoming_messages",
 			mcp.WithDescription("Get recent incoming messages from the last N minutes (default 60, max 1440 = 24 hours)."),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithNumber("minutes", mcp.Description("Time window in minutes (default 60, max 1440)")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1087,7 +1124,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_last_outgoing_messages",
 			mcp.WithDescription("Get recent outgoing messages from the last N minutes (default 60, max 1440 = 24 hours)."),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithNumber("minutes", mcp.Description("Time window in minutes (default 60, max 1440)")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1114,7 +1151,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_read_chat",
 			mcp.WithDescription("Mark chat messages as read"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Chat ID")),
 			mcp.WithString("id_message", mcp.Description("ID of a specific message (optional)")),
 		),
@@ -1143,7 +1180,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_delete_notification",
 			mcp.WithDescription("Delete a notification from the queue (acknowledge receipt)"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithNumber("receipt_id", mcp.Required(), mcp.Description("Notification ID (receiptId from receiveNotification)")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1168,7 +1205,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_set_group_admin",
 			mcp.WithDescription("Promote a group member to admin"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_id", mcp.Required(), mcp.Description("Group ID (120363XXX@g.us)")),
 			mcp.WithString("participant_chat_id", mcp.Required(), mcp.Description("Participant chat ID (79001234567@c.us)")),
 		),
@@ -1198,7 +1235,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_remove_group_admin",
 			mcp.WithDescription("Revoke admin rights from a group member"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_id", mcp.Required(), mcp.Description("Group ID (120363XXX@g.us)")),
 			mcp.WithString("participant_chat_id", mcp.Required(), mcp.Description("Participant chat ID (79001234567@c.us)")),
 		),
@@ -1228,7 +1265,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_leave_group",
 			mcp.WithDescription("Leave a WhatsApp group"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("group_id", mcp.Required(), mcp.Description("Group ID (120363XXX@g.us)")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1255,7 +1292,7 @@ func registerTools(s *Server) {
 	s.addTool(
 		mcp.NewTool("whatsapp_get_contact_avatar",
 			mcp.WithDescription("Get the avatar of a contact or group"),
-			mcp.WithNumber("instance_id", mcp.Required(), mcp.Description("WhatsApp instance ID")),
+			mcp.WithNumber("instance_id", mcp.Description(instanceIDHint)),
 			mcp.WithString("chat_id", mcp.Required(), mcp.Description("Contact or group ID")),
 		),
 		mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1348,6 +1385,9 @@ func registerTools(s *Server) {
 			return mcp.NewToolResultText(string(result)), nil
 		}),
 	)
+
+	registerCallTools(s)
+	registerDownloadTool(s)
 }
 
 // marshalJSON marshals a value to JSON bytes.
@@ -1367,8 +1407,8 @@ func qrToolResultMeta(base64, mimeType string) *mcp.Meta {
 }
 
 // resolveInstanceID returns the instance ID for a tool call.
-// Priority: explicit argument > authenticated context (OAuth/proxy mode).
-// This allows instance_id to be omitted when the client authenticated via OAuth.
+// Priority: explicit argument > the only attached instance (Keycloak mode) > authenticated
+// context (OAuth/proxy mode). This allows instance_id to be omitted when it is unambiguous.
 func resolveInstanceID(ctx context.Context, req mcp.CallToolRequest) (uint64, error) {
 	// Try explicit argument first.
 	args := req.GetArguments()
@@ -1377,13 +1417,37 @@ func resolveInstanceID(ctx context.Context, req mcp.CallToolRequest) (uint64, er
 		if err != nil {
 			return 0, err
 		}
+		if _, _, keycloak := infrastructure.UserFromContext(ctx); keycloak {
+			return instanceIDFromNumber(f)
+		}
 		return uint64(f), nil
+	}
+	if user, store, ok := infrastructure.UserFromContext(ctx); ok {
+		attached, err := store.List(ctx, user.Subject)
+		if err != nil {
+			return 0, err
+		}
+		switch len(attached) {
+		case 0:
+			return 0, fmt.Errorf("no instance is attached to this account yet: call whatsapp_connect for the link")
+		case 1:
+			return attached[0].InstanceID, nil
+		default:
+			return 0, fmt.Errorf("instance_id is required: attached instances are %s", attachedIDs(attached))
+		}
 	}
 	// Fall back to authenticated context (set by proxy auth middleware).
 	if id, ok := infrastructure.GetInstanceIDFromContext(ctx); ok && id > 0 {
 		return id, nil
 	}
 	return 0, fmt.Errorf("instance_id is required")
+}
+
+func instanceIDFromNumber(f float64) (uint64, error) {
+	if math.IsNaN(f) || f <= 0 || f > domain.MaxInstanceID || f != math.Trunc(f) {
+		return 0, fmt.Errorf("instance_id must be a positive whole number")
+	}
+	return uint64(f), nil
 }
 
 // toBoolPtr converts an interface{} to *bool.
@@ -1424,6 +1488,109 @@ func toFloat64(v interface{}) (float64, bool) {
 		return float64(n), true
 	}
 	return 0, false
+}
+
+func pngToUnicode(b64 string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", err
+	}
+	src, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+
+	dark := func(x, y int) bool {
+		r, g, b, _ := src.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+		return (r+g+b)/3 < 0x8000
+	}
+
+	module := w
+	for _, y := range []int{h / 4, h / 2, 3 * h / 4} {
+		run := 1
+		prev := dark(0, y)
+		for x := 1; x < w; x++ {
+			d := dark(x, y)
+			if d == prev {
+				run++
+				continue
+			}
+			if run < module {
+				module = run
+			}
+			run = 1
+			prev = d
+		}
+	}
+	if module < 1 {
+		module = 1
+	}
+	cols := w / module
+	rows := h / module
+	if cols < 21 {
+		return "", fmt.Errorf("could not detect QR modules (got %d columns)", cols)
+	}
+
+	cell := func(cx, cy int) bool {
+		if cy >= rows {
+			return false
+		}
+		return dark(cx*module+module/2, cy*module+module/2)
+	}
+
+	const margin = 2
+	pad := strings.Repeat(" ", margin)
+	var sb strings.Builder
+	sb.WriteString("\n")
+	for y := 0; y < rows; y += 2 {
+		sb.WriteString(pad)
+		for x := 0; x < cols; x++ {
+			top := cell(x, y)
+			bot := cell(x, y+1)
+			switch {
+			case top && bot:
+				sb.WriteRune('█')
+			case top:
+				sb.WriteRune('▀')
+			case bot:
+				sb.WriteRune('▄')
+			default:
+				sb.WriteRune(' ')
+			}
+		}
+		sb.WriteString(pad)
+		sb.WriteRune('\n')
+	}
+	return sb.String(), nil
+}
+
+func normalizeQR(b64 string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", err
+	}
+	src, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	w := src.Bounds().Dx()
+	switch {
+	case w > 512:
+		return resizeQR(b64, 512)
+	case w < 300:
+		factor := (300 + w - 1) / w
+		dst := image.NewRGBA(image.Rect(0, 0, w*factor, src.Bounds().Dy()*factor))
+		draw.NearestNeighbor.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, dst); err != nil {
+			return "", err
+		}
+		return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	default:
+		return b64, nil
+	}
 }
 
 // resizeQR decodes a base64-encoded PNG, resizes it to maxSide pixels

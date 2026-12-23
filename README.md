@@ -22,13 +22,50 @@
 
 ---
 
-MCP gateway for GREEN-API WhatsApp. Lets AI agents (Claude Desktop, OpenClaw, Cursor, and others) send messages, manage instances, and receive notifications via WhatsApp using the [Model Context Protocol](https://modelcontextprotocol.io).
+MCP gateway for GREEN-API WhatsApp, Telegram, MAX and Instagram. Lets AI agents (Claude Desktop, OpenClaw, Cursor, and others) send messages, manage instances, and receive notifications using the [Model Context Protocol](https://modelcontextprotocol.io).
 
 ## What it does
 
-Send text messages, files by URL, locations, contacts, polls. Forward and edit messages. Manage groups (create, fetch data, add/remove participants). Check phone numbers for WhatsApp, fetch contacts and their info. Get instance state and settings, QR code for authorization. Receive incoming notifications via polling or an HTTP receiver. Partner API for creating/deleting instances. Multi-instance support in a single gateway. Prompt templates for common scenarios (customer support, broadcasts). Prometheus metrics and OpenTelemetry.
+Send text messages, files by URL, locations, contacts, polls. Forward and edit messages. Manage groups (create, fetch data, add/remove participants). Check phone numbers for WhatsApp, fetch contacts and their info. Get instance state and settings, QR code for authorization. Download the original files of messages. Make and answer voice calls. Receive incoming notifications. Partner API for creating/deleting instances. Multi-instance support in a single gateway. Prompt templates for common scenarios (customer support, broadcasts). Prometheus metrics and OpenTelemetry.
 
-Instructions for connecting the MCP server can be found on [our website](https://green-api.com/en/docs/integration/mcp/integration-setup/)
+## Hosted servers
+
+GREEN-API runs this gateway for each messenger (Streamable HTTP). No installation is needed:
+
+| Messenger | Address |
+|---|---|
+| WhatsApp | `https://mcp.green-api.com/mcp` |
+| Telegram | `https://mcp-telegram.green-api.com/mcp` |
+| MAX | `https://mcp-max.green-api.com/mcp` |
+| Instagram | `https://mcp-instagram.green-api.com/mcp` |
+
+1. Add the address to your AI client as a remote MCP server or custom connector. Leave the OAuth Client ID empty.
+2. Sign in with your GREEN-API account.
+3. Ask the assistant to connect your instance. It returns a link where you enter the instance ID and API token once.
+
+See also the [setup guide](https://green-api.com/en/docs/integration/mcp/integration-setup/). Agent skills: [WhatsApp](skills/green-api-whatsapp/SKILL.md), [Telegram](skills/green-api-telegram/SKILL.md), [MAX](skills/green-api-max/SKILL.md).
+
+## Telegram, MAX and Instagram
+
+The same binary also serves the GREEN-API [Telegram](https://green-api.com/en/telegram/docs/api/), [MAX](https://green-api.com/v3/docs/api/) and [Instagram](https://green-api.com/en/instagram/docs/api/) (beta) APIs. The `messenger` setting (`GREEN_API_MESSENGER`) picks one tool set per running server:
+
+| `messenger` | Tools |
+|---|---|
+| `whatsapp` (default) | the WhatsApp tools below |
+| `telegram` | 61 tools, prefix `telegram_` |
+| `max` | 64 tools, prefix `max_` |
+| `instagram` | 63 tools, prefix `instagram_` |
+
+```bash
+export GREEN_API_MESSENGER=telegram
+export GREEN_API_INSTANCE_ID=4100000001
+export GREEN_API_TOKEN=your_token
+export GREEN_API_URL=https://4100.api.green-api.com   # apiUrl from the instance page
+./green-api-mcp-gateway
+```
+
+- **Telegram and MAX:** linking the account, messages, files, polls, reactions, chat history, notifications, groups, contacts, settings and the Partner API.
+- **Instagram:** Direct chats, posts, carousels and Reels, comments and likes. The account signs in with its login and password or through GREEN-API's browser extension; there is no QR code.
 
 ## Architecture
 
@@ -49,8 +86,12 @@ internal/
       resources.go                    — MCP resources
       prompts.go                      — MCP prompts
     webhook/
-      bridge.go                       — polling bridge
+      bridge.go                       — polling bridge (off by default)
       receiver.go                     — HTTP receiver
+    keycloak/                         — Keycloak sign-in and the instances page
+    instancestore/                    — attached instances in Redis
+    callvoice/                        — audio for voice calls
+  messenger/                          — Telegram, MAX and Instagram tool sets
 ```
 
 ## Build
@@ -59,7 +100,7 @@ internal/
 go build -o green-api-mcp-gateway ./cmd/server
 ```
 
-Requires Go 1.25+.
+Requires Go 1.26+.
 
 ## Transports & endpoints
 
@@ -84,6 +125,11 @@ When `auth.mode: proxy` is enabled, the OAuth 2.0 PKCE endpoints are added too:
 - `GET /authorize` — browser-facing authorization form
 - `POST /token` — token exchange
 
+With `auth.mode: keycloak` the gateway is a protected resource of the Keycloak MCP realm instead of an OAuth server of its own (see Keycloak mode):
+
+- `GET /.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/mcp`) — RFC 9728 metadata naming the MCP realm
+- `/instances` — the instances page, opened through the link `whatsapp_connect` returns
+
 ## Configuration
 
 ### Via YAML
@@ -94,7 +140,7 @@ server:
   port: 8090
 
 auth:
-  mode: config       # config | proxy
+  mode: config       # config | proxy | keycloak
   cache_ttl: 300     # seconds (proxy mode only)
 
 green_api:
@@ -104,8 +150,7 @@ green_api:
       api_url: "https://api.green-api.com"
 
 webhook:
-  mode: polling
-  polling_timeout: 20
+  mode: disabled     # disabled | polling | receiver
 
 rate_limit:
   requests_per_second: 10
@@ -129,11 +174,37 @@ The variables below cover both deployment modes. Credentials variables (`GREEN_A
 - `GREEN_API_PORT` — HTTP port (defaults to `8090`)
 - `GREEN_API_BASE_URL` — public base URL (used for OAuth issuer/redirects, e.g. `https://mcp.example.com`)
 - `GREEN_API_WIDGET_DOMAIN` — unique widget origin for ChatGPT Apps submission metadata (defaults to `GREEN_API_BASE_URL`, then `https://mcp.green-api.com`)
-- `GREEN_API_AUTH_MODE` — `config` or `proxy`
+- `GREEN_API_AUTH_MODE` — `config`, `proxy` or `keycloak`
 - `GREEN_API_AUTH_CACHE_TTL` — proxy-auth credential cache TTL (seconds)
-- `GREEN_API_WEBHOOK_MODE` — `polling` or `receiver`
+- `GREEN_API_WEBHOOK_MODE` — `disabled` (default), `polling` or `receiver`. `polling` deletes every notification from the instance queue after logging it, so `whatsapp_receive_notification` and other programs reading the queue will not get them
+- `GREEN_API_MESSENGER` — `whatsapp` (default), `telegram`, `max` or `instagram`
+- `GREEN_API_PARTNER_URL` — Partner API host for the Telegram, MAX and Instagram partner tools (defaults to `https://api.green-api.com`)
 - `LOG_LEVEL` — log level
 - `LOG_FORMAT` — `text` or `json`
+- keycloak mode: `KEYCLOAK_ISSUER`, `KEYCLOAK_JWKS_URL`, `KEYCLOAK_TOKEN_URL`, `MCP_RESOURCE_URL`, `MCP_CONNECT_CLIENT_ID`, `MCP_CONNECT_CLIENT_SECRET`, `MCP_SESSION_KEY` (base64, 32 bytes), `MCP_PAGE_SESSION_LIFETIME` (default `30m`), `MCP_SCOPES` (default `mcp-gateway`), `INSTANCE_REDIS_URL` (`redis://` or `rediss://`), `INSTANCE_REDIS_CLUSTER` (`true` for Redis Cluster, see below), `INSTANCE_ENCRYPTION_KEYS` (`id:base64-32-bytes[,older...]`, the first seals), `INSTANCE_ALLOWED_API_HOSTS` (comma-separated), `INSTANCE_DEFAULT_API_URL` (default `https://api.green-api.com`)
+
+### Keycloak mode
+
+Set `auth.mode: keycloak` to authenticate MCP requests with access tokens issued by the Keycloak MCP realm. Keycloak mode serves Streamable HTTP at `/mcp` only.
+
+Instance credentials are entered on a browser page, not in the AI client. Attachments belong to the signed-in account and are shared by its AI clients:
+
+- `whatsapp_connect` returns an instance management link;
+- `whatsapp_list_instances` lists the attached instances;
+- `whatsapp_disconnect` removes an attachment.
+
+Credentials are stored in Redis with encrypted API tokens. Configured `green_api.instances` are ignored in this mode. The rate limit applies to the attached instance a call uses; config and proxy modes are unchanged.
+
+Configuration: the Keycloak issuer, the MCP resource URL (the tokens' audience), the browser client `mcp-connect` and its secret, the session key, Redis and the instance encryption keys; `config/config.example.yaml` lists every setting and its default. The browser client needs these gateway URLs:
+
+- redirect URI: `{gateway}/instances/callback`
+- post-logout redirect URI: `{gateway}/instances/resume`
+
+Attached API URLs must be on `instances.allowed_api_hosts`; an empty one means `instances.default_api_url`. The page session lasts 30 minutes by default (`MCP_PAGE_SESSION_LIFETIME`).
+
+Redis must use persistent storage (AOF and RDB, `maxmemory-policy noeviction`). For Redis Cluster, `INSTANCE_REDIS_URL` names a node or discovery endpoint, `rediss://user:password@redis-cluster.redis:6379`; more seed nodes are optional, `?addr=redis-1.redis:6379&addr=redis-2.redis:6379`. Every node's TLS certificate is checked against the URL's host; when each node has its own certificate, add `tls_verify_node_host=true`. Replica reads are refused. Back up the instance encryption keys separately from Redis: the stored tokens cannot be read without them. Access tokens and page sessions already issued stay valid until they expire.
+
+In every mode, the GREEN-API client redacts the request's API token from error text: a failed request keeps its cause and an error answer its upstream message, without the URL.
 
 ## Run
 
@@ -199,6 +270,7 @@ docker run --rm -i \
 - `whatsapp_forward_messages` — forward
 - `whatsapp_edit_message` — edit
 - `whatsapp_delete_message` — delete
+- `whatsapp_download_file` — original file of a message at full quality: a fresh link, plus the image itself for images up to 2 MB
 
 ### Instance
 
@@ -229,11 +301,23 @@ docker run --rm -i \
 - `whatsapp_remove_group_participant` — remove a participant
 - `whatsapp_leave_group` — leave a group
 
+### Calls
+
+- `whatsapp_make_call` — start a voice call; with `audio_url` (Ogg/Opus in Opus low-delay mode, for example `ffmpeg -c:a libopus -b:a 32k -application lowdelay`) the server plays that recording when the person answers, then ends the call
+- `whatsapp_accept_call` — answer the incoming call
+- `whatsapp_reject_call` — decline the incoming call
+- `whatsapp_end_call` — end the current call
+- `whatsapp_get_call_state` — current call state and why the last call ended
+- `whatsapp_last_incoming_calls` — incoming calls journal
+- `whatsapp_last_outgoing_calls` — outgoing calls journal
+- `whatsapp_get_call_recording` — recording of a finished call
+
 ### Notifications
 
 [*Link to documentation*](https://green-api.com/en/docs/integration/mcp/tools/#notification-queue)
 
 - `whatsapp_receive_notification` — receive an incoming notification (long-poll)
+- `whatsapp_delete_notification` — remove a handled notification from the queue
 
 ### Partner API
 

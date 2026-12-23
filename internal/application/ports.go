@@ -3,15 +3,16 @@
 
 // Package application defines the ports (interfaces) that the domain uses
 // to communicate with external systems. Infrastructure adapters implement these.
-// Follows the Ports & Adapters (hexagonal) architecture pattern,
-// consistent with sw-pool-manager's internal/usecase/instance/types.go approach.
+// Follows the Ports & Adapters (hexagonal) architecture pattern.
 package application
 
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"time"
 
+	"github.com/green-api/green-api-mcp-gateway/internal/apimethod"
 	"github.com/green-api/green-api-mcp-gateway/internal/domain"
 )
 
@@ -29,6 +30,16 @@ type CredentialStore interface {
 
 	// RemoveInstance removes credentials for an instance.
 	RemoveInstance(instanceID uint64)
+}
+
+type UserInstanceStore interface {
+	Get(ctx context.Context, subject string, instanceID uint64) (*domain.InstanceCredentials, error)
+
+	List(ctx context.Context, subject string) ([]domain.AttachedInstance, error)
+
+	Put(ctx context.Context, subject string, creds *domain.InstanceCredentials) error
+
+	Delete(ctx context.Context, subject string, instanceID uint64) error
 }
 
 // WhatsAppClient is the primary port for interacting with the Green API.
@@ -124,6 +135,12 @@ type WhatsAppClient interface {
 	// LastOutgoingMessages returns recent outgoing messages.
 	LastOutgoingMessages(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error)
 
+	LastIncomingCalls(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error)
+
+	LastOutgoingCalls(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error)
+
+	CallsRtcURL(ctx context.Context, instanceID uint64) (string, error)
+
 	// ReadChat marks messages in a chat as read.
 	ReadChat(ctx context.Context, instanceID uint64, req domain.ReadChatRequest) (json.RawMessage, error)
 
@@ -138,6 +155,16 @@ type WhatsAppClient interface {
 
 	// SendFileByUpload sends a file directly (multipart upload) to a chat.
 	SendFileByUpload(ctx context.Context, instanceID uint64, chatID, caption, filename string, fileData []byte) (json.RawMessage, error)
+}
+
+type MessengerClient interface {
+	Call(ctx context.Context, instanceID uint64, method apimethod.Method, body any, query url.Values) (json.RawMessage, error)
+	Upload(ctx context.Context, instanceID uint64, method apimethod.Method, fields map[string]string, filename string, data []byte) (json.RawMessage, error)
+	StoreFile(ctx context.Context, instanceID uint64, filename string, data []byte) (json.RawMessage, error)
+	Partner(ctx context.Context, method apimethod.Method, partnerToken string, body any) (json.RawMessage, error)
+	NextNotification(ctx context.Context, instanceID uint64, timeoutSeconds int) (*domain.NotificationBody, error)
+	AckNotification(ctx context.Context, instanceID uint64, receiptID int) error
+	GetStateInstance(ctx context.Context, instanceID uint64) (*domain.StateInstanceResponse, error)
 }
 
 // MCPTransport is the port for serving MCP protocol.

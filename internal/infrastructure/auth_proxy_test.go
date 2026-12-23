@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,6 +138,15 @@ func (m *MockWhatsAppClient) LastIncomingMessages(_ context.Context, _ uint64, _
 func (m *MockWhatsAppClient) LastOutgoingMessages(_ context.Context, _ uint64, _ int) (json.RawMessage, error) {
 	return nil, nil
 }
+func (m *MockWhatsAppClient) LastIncomingCalls(_ context.Context, _ uint64, _ int) (json.RawMessage, error) {
+	return nil, nil
+}
+func (m *MockWhatsAppClient) LastOutgoingCalls(_ context.Context, _ uint64, _ int) (json.RawMessage, error) {
+	return nil, nil
+}
+func (m *MockWhatsAppClient) CallsRtcURL(_ context.Context, _ uint64) (string, error) {
+	return "", nil
+}
 func (m *MockWhatsAppClient) ReadChat(_ context.Context, _ uint64, _ domain.ReadChatRequest) (json.RawMessage, error) {
 	return nil, nil
 }
@@ -157,8 +167,7 @@ func (m *MockWhatsAppClient) SendFileByUpload(_ context.Context, _ uint64, _, _,
 
 func TestProxyAuthManager_ExtractCredentialsFromRequest(t *testing.T) {
 	client := &MockWhatsAppClient{}
-	fallbackStore := NewCredentialManager()
-	manager := NewProxyAuthManager(client, fallbackStore, 300)
+	manager := NewProxyAuthManager(client, 300)
 
 	tests := []struct {
 		name       string
@@ -279,8 +288,7 @@ func TestProxyAuthManager_ValidateCredentials(t *testing.T) {
 		},
 	}
 
-	fallbackStore := NewCredentialManager()
-	manager := NewProxyAuthManager(client, fallbackStore, 1) // 1 second cache for testing
+	manager := NewProxyAuthManager(client, 1) // 1 second cache for testing
 
 	tests := []struct {
 		name    string
@@ -335,17 +343,7 @@ func TestProxyAuthManager_ValidateCredentials(t *testing.T) {
 
 func TestProxyAuthManager_GetCredentialsForRequest(t *testing.T) {
 	client := &MockWhatsAppClient{}
-	fallbackStore := NewCredentialManager()
-
-	// Add a fallback instance
-	fallbackCreds := &domain.InstanceCredentials{
-		InstanceID: 1111111111,
-		APIToken:   "fallback-token",
-		APIURL:     "https://api.green-api.com",
-	}
-	fallbackStore.AddInstance(fallbackCreds)
-
-	manager := NewProxyAuthManager(client, fallbackStore, 300)
+	manager := NewProxyAuthManager(client, 300)
 
 	tests := []struct {
 		name     string
@@ -365,19 +363,18 @@ func TestProxyAuthManager_GetCredentialsForRequest(t *testing.T) {
 			wantID: 1234567890,
 		},
 		{
-			name: "fallback to config credentials",
+			name: "instance_id query parameter is not a credential",
 			setupReq: func() *http.Request {
-				req := httptest.NewRequest("GET", "/?instance_id=1111111111", nil)
-				return req
+				return httptest.NewRequest("GET", "/?instance_id=1111111111", nil)
 			},
-			wantID: 1111111111,
+			wantErr: true,
 		},
 		{
-			name: "fallback to first available config instance",
+			name: "no credentials",
 			setupReq: func() *http.Request {
 				return httptest.NewRequest("GET", "/", nil)
 			},
-			wantID: 1111111111, // first (and only) instance in fallback store
+			wantErr: true,
 		},
 	}
 
@@ -409,8 +406,7 @@ func TestProxyAuthManager_GetCredentialsForRequest(t *testing.T) {
 
 func TestProxyAuthManager_CleanExpiredCache(t *testing.T) {
 	client := &MockWhatsAppClient{}
-	fallbackStore := NewCredentialManager()
-	manager := NewProxyAuthManager(client, fallbackStore, 0) // 0 second cache for immediate expiry
+	manager := NewProxyAuthManager(client, 0) // 0 second cache for immediate expiry
 
 	// Add an item to cache
 	creds := &domain.InstanceCredentials{
@@ -441,17 +437,7 @@ func TestProxyAuthManager_CleanExpiredCache(t *testing.T) {
 
 func TestProxyAuthMiddleware(t *testing.T) {
 	client := &MockWhatsAppClient{}
-	fallbackStore := NewCredentialManager()
-
-	// Add fallback credentials
-	fallbackCreds := &domain.InstanceCredentials{
-		InstanceID: 1111111111,
-		APIToken:   "fallback-token",
-		APIURL:     "https://api.green-api.com",
-	}
-	fallbackStore.AddInstance(fallbackCreds)
-
-	manager := NewProxyAuthManager(client, fallbackStore, 300)
+	manager := NewProxyAuthManager(client, 300)
 	middleware := manager.ProxyAuthMiddleware()
 
 	// Test handler that checks for credentials in context
@@ -486,12 +472,18 @@ func TestProxyAuthMiddleware(t *testing.T) {
 			wantInstanceID: "1234567890",
 		},
 		{
-			name: "fallback credentials",
+			name: "no credentials",
 			setupReq: func() *http.Request {
 				return httptest.NewRequest("GET", "/", nil)
 			},
-			wantStatus:     http.StatusOK,
-			wantInstanceID: "1111111111",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "instance_id query parameter is not a credential",
+			setupReq: func() *http.Request {
+				return httptest.NewRequest("GET", "/?instance_id=1111111111", nil)
+			},
+			wantStatus: http.StatusUnauthorized,
 		},
 	}
 
@@ -510,5 +502,21 @@ func TestProxyAuthMiddleware(t *testing.T) {
 				t.Errorf("ProxyAuthMiddleware() instanceID = %v, want %v", rr.Body.String(), tt.wantInstanceID)
 			}
 		})
+	}
+}
+
+func TestProxyAuthMiddlewarePointsUnauthenticatedClientsToOAuth(t *testing.T) {
+	m := NewProxyAuthManager(&MockWhatsAppClient{}, 300)
+	m.SetOAuthServer(NewOAuthServer("https://mcp.example.com", &MockWhatsAppClient{}, NewCredentialManager()))
+	handler := m.ProxyAuthMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("a request without credentials reached the MCP handler")
+	}))
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest("POST", "/mcp", nil))
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+	if got := rr.Header().Get("WWW-Authenticate"); !strings.Contains(got, "/.well-known/oauth-protected-resource") {
+		t.Errorf("WWW-Authenticate = %q, want a pointer to the OAuth metadata", got)
 	}
 }

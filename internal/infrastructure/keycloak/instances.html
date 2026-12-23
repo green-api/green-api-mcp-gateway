@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{with .Messenger}}{{.}} {{end}}Instances — GREEN-API</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f0f4ee;min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:24px}
+.card{background:#fff;border-radius:16px;box-shadow:0 4px 24px rgba(0,0,0,.08);padding:32px;width:100%;max-width:520px;margin-top:4vh}
+.logo-wrap{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.logo-wrap img{width:40px;height:40px;border-radius:50%}
+.logo-name{font-size:1.05rem;font-weight:700;color:#1a1a1a}
+h1{font-size:1.15rem;font-weight:700;color:#1a1a1a;margin-bottom:6px}
+h2{font-size:.8rem;font-weight:700;color:#3a9400;text-transform:uppercase;letter-spacing:.04em;margin:22px 0 10px}
+p.sub{font-size:.875rem;color:#666;line-height:1.5}
+.error{background:#fff8f0;border:1.5px solid #f5c077;border-radius:10px;padding:10px 14px;color:#8a4800;font-size:.875rem;margin:14px 0}
+table{width:100%;border-collapse:collapse;font-size:.875rem}
+td{padding:9px 4px;border-bottom:1px solid #eee;color:#333;vertical-align:middle}
+td.muted{color:#888;font-size:.8rem}
+td.act{text-align:right}
+.empty{font-size:.875rem;color:#888;padding:6px 0}
+.field{margin-bottom:12px}
+label{display:block;font-size:.8rem;font-weight:600;color:#444;margin-bottom:5px}
+.hint{font-size:.75rem;color:#888;margin-top:4px}
+input[type=text],input[type=password]{width:100%;padding:10px 13px;border:1.5px solid #e0e0e0;border-radius:10px;font-size:.95rem;color:#1a1a1a;background:#fafafa}
+input:focus{outline:none;border-color:#3a9400;box-shadow:0 0 0 3px rgba(58,148,0,.15);background:#fff}
+button{border:none;border-radius:10px;font-weight:700;cursor:pointer}
+button.primary{width:100%;padding:12px;background:#3a9400;color:#fff;font-size:1rem;margin-top:4px}
+button.primary:hover{background:#2e7500}
+button.link{background:none;color:#8a4800;font-size:.8rem;padding:4px 6px}
+button.link:hover{text-decoration:underline}
+.footer{display:flex;gap:10px;justify-content:center;margin-top:22px;flex-wrap:wrap}
+.footer button{background:none;color:#3a9400;font-size:.8rem;padding:4px}
+.footer button:hover{text-decoration:underline}
+.footer a{color:#3a9400;font-size:.8rem;padding:4px;text-decoration:none}
+.footer a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo-wrap">
+    <img src="/favicon.png" alt="">
+    <span class="logo-name">GREEN-API</span>
+  </div>
+  {{if eq .Kind "mismatch"}}
+  <h1>Sign in to manage instances</h1>
+  <p class="sub">Your browser is signed in to a different GREEN-API account than the one connected to your AI client.</p>
+  <p class="sub">Sign in using the account connected to your AI client.</p>
+  <form method="post" action="/instances/sign-out">
+    <input type="hidden" name="for" value="{{.For}}">
+    <button class="primary" type="submit">Sign in again</button>
+  </form>
+  <p class="hint">This will end your current browser session and may disconnect other AI clients connected through that session.</p>
+  {{else}}
+  <h1>{{with .Messenger}}{{.}} instance{{else}}Instance{{end}} management</h1>
+  <p class="sub">Manage instances available to AI clients connected with your GREEN-API account.</p>
+  {{end}}
+  {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+  {{if and (eq .Kind "notice") (not .For)}}<p class="hint">Request a new link from your AI client.</p>{{end}}
+  {{if eq .Kind "manage"}}
+  <h2>Attached instances</h2>
+  {{if .Instances}}
+  <table>
+    {{range .Instances}}
+    <tr>
+      <td><strong>{{.InstanceID}}</strong></td>
+      <td class="muted">{{.APIURL}}</td>
+      <td class="act">
+        <form method="post" action="/instances/detach">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="for" value="{{$.For}}">
+          <input type="hidden" name="instance_id" value="{{.InstanceID}}">
+          <button class="link" type="submit">Detach</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+  </table>
+  {{else}}<p class="empty">No instances attached yet.</p>{{end}}
+
+  <h2>Attach {{with .Messenger}}{{.}} {{end}}instance</h2>
+  <form method="post" action="/instances/attach" autocomplete="off">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="for" value="{{.For}}">
+    <div class="field">
+      <label for="instance_id">Instance ID</label>
+      <input type="text" id="instance_id" name="instance_id" inputmode="numeric" required>
+      <p class="hint">To update the API token of an attached instance, enter its ID again.</p>
+    </div>
+    <div class="field">
+      <label for="api_token">API token</label>
+      <input type="password" id="api_token" name="api_token" required>
+      <p class="hint">From the instance page in console.green-api.com.</p>
+    </div>
+    <div class="field">
+      <label for="api_url">API URL</label>
+      <input type="text" id="api_url" name="api_url" placeholder="https://api.green-api.com">
+      <p class="hint">Only if your instance page shows a different apiUrl.</p>
+    </div>
+    <button class="primary" type="submit">Save</button>
+    <p class="hint">Saved instances are available to your AI clients immediately.</p>
+  </form>
+  {{end}}
+  <div class="footer">
+    {{if and (eq .Kind "notice") .For}}<form method="get" action="/instances"><input type="hidden" name="for" value="{{.For}}"><button type="submit">Retry</button></form>{{end}}
+    <a href="/instances/sign-out">Sign out</a>
+  </div>
+</div>
+</body>
+</html>

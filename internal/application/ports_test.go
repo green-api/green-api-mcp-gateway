@@ -175,6 +175,15 @@ func (m *mockWhatsAppClient) LastIncomingMessages(_ context.Context, _ uint64, _
 func (m *mockWhatsAppClient) LastOutgoingMessages(_ context.Context, _ uint64, _ int) (json.RawMessage, error) {
 	return json.RawMessage(`[]`), nil
 }
+func (m *mockWhatsAppClient) LastIncomingCalls(_ context.Context, _ uint64, _ int) (json.RawMessage, error) {
+	return json.RawMessage(`[]`), nil
+}
+func (m *mockWhatsAppClient) LastOutgoingCalls(_ context.Context, _ uint64, _ int) (json.RawMessage, error) {
+	return json.RawMessage(`[]`), nil
+}
+func (m *mockWhatsAppClient) CallsRtcURL(_ context.Context, _ uint64) (string, error) {
+	return "", nil
+}
 func (m *mockWhatsAppClient) ReadChat(_ context.Context, _ uint64, _ domain.ReadChatRequest) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }

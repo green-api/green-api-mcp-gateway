@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -62,6 +63,7 @@ type OAuthServer struct {
 	issuerURL string
 	client    application.WhatsAppClient
 	store     application.CredentialStore
+	redirects *redirectAllowlist
 
 	codeMu sync.Mutex
 	codes  map[string]*pendingCode
@@ -89,13 +91,24 @@ type issuedToken struct {
 // NewOAuthServer creates a new OAuth 2.0 server.
 // issuerURL is the public base URL of this server (e.g. https://example.com).
 func NewOAuthServer(issuerURL string, client application.WhatsAppClient, store application.CredentialStore) *OAuthServer {
+	redirects, _ := newRedirectAllowlist(nil)
 	return &OAuthServer{
 		issuerURL: strings.TrimRight(issuerURL, "/"),
 		client:    client,
 		store:     store,
+		redirects: redirects,
 		codes:     make(map[string]*pendingCode),
 		tokens:    make(map[string]*issuedToken),
 	}
+}
+
+func (o *OAuthServer) SetRedirectAllowlist(extra []string) error {
+	redirects, err := newRedirectAllowlist(extra)
+	if err != nil {
+		return err
+	}
+	o.redirects = redirects
+	return nil
 }
 
 // LookupToken returns credentials for a valid, non-expired bearer token.
@@ -181,6 +194,7 @@ func (o *OAuthServer) MetadataHandler() http.HandlerFunc {
 			"issuer":                                o.issuerURL,
 			"authorization_endpoint":                o.issuerURL + "/authorize",
 			"token_endpoint":                        o.issuerURL + "/token",
+			"registration_endpoint":                 o.issuerURL + "/register",
 			"response_types_supported":              []string{"code"},
 			"grant_types_supported":                 []string{"authorization_code"},
 			"code_challenge_methods_supported":      []string{"S256"},
@@ -189,6 +203,76 @@ func (o *OAuthServer) MetadataHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(meta)
 	}
+}
+
+func (o *OAuthServer) RegisterHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setCORSHeaders(w)
+		switch r.Method {
+		case http.MethodOptions:
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case http.MethodPost:
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			RedirectURIs []string `json:"redirect_uris"`
+			ClientName   string   `json:"client_name,omitempty"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+			writeRegistrationError(w, "invalid_client_metadata", "malformed JSON body")
+			return
+		}
+		if len(req.RedirectURIs) == 0 {
+			writeRegistrationError(w, "invalid_redirect_uri", "redirect_uris is required")
+			return
+		}
+		for _, u := range req.RedirectURIs {
+			if _, err := url.ParseRequestURI(u); err != nil {
+				writeRegistrationError(w, "invalid_redirect_uri", "malformed redirect_uri: "+u)
+				return
+			}
+			if !o.redirects.allowed(u) {
+				writeRegistrationError(w, "invalid_redirect_uri", "redirect_uri is not allowed: "+u)
+				return
+			}
+		}
+
+		clientID, err := randomToken(16)
+		if err != nil {
+			writeTokenError(w, "server_error", "could not generate client_id")
+			return
+		}
+
+		resp := map[string]interface{}{
+			"client_id":                  clientID,
+			"client_id_issued_at":        time.Now().Unix(),
+			"redirect_uris":              req.RedirectURIs,
+			"grant_types":                []string{"authorization_code"},
+			"response_types":             []string{"code"},
+			"token_endpoint_auth_method": "none",
+		}
+		if req.ClientName != "" {
+			resp["client_name"] = req.ClientName
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+}
+
+func writeRegistrationError(w http.ResponseWriter, code, description string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error":             code,
+		"error_description": description,
+	})
 }
 
 // ── Authorization endpoint ────────────────────────────────────────────────────
@@ -297,6 +381,11 @@ func (o *OAuthServer) showForm(w http.ResponseWriter, r *http.Request, instanceI
 	q := r.URL.Query()
 	clientID := q.Get("client_id")
 
+	if !o.redirects.allowed(q.Get("redirect_uri")) {
+		http.Error(w, "invalid_request: redirect_uri is missing or not allowed", http.StatusBadRequest)
+		return
+	}
+
 	// If instance ID is not yet known (first load) and client_id looks like a numeric
 	// instance ID, pre-fill the field so the user only needs to enter the API token.
 	if instanceID == "" {
@@ -308,6 +397,7 @@ func (o *OAuthServer) showForm(w http.ResponseWriter, r *http.Request, instanceI
 	data := authorizeFormData{
 		ClientID:            clientID,
 		RedirectURI:         q.Get("redirect_uri"),
+		RedirectHost:        redirectHost(q.Get("redirect_uri")),
 		CodeChallenge:       q.Get("code_challenge"),
 		CodeChallengeMethod: q.Get("code_challenge_method"),
 		State:               q.Get("state"),
@@ -346,6 +436,10 @@ func (o *OAuthServer) processForm(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid_request: malformed redirect_uri", http.StatusBadRequest)
 		return
 	}
+	if !o.redirects.allowed(redirectURI) {
+		http.Error(w, "invalid_request: redirect_uri is not allowed", http.StatusBadRequest)
+		return
+	}
 
 	isAJAX := r.Header.Get("X-Requested-With") == "fetch"
 
@@ -360,6 +454,7 @@ func (o *OAuthServer) processForm(w http.ResponseWriter, r *http.Request) {
 		data := authorizeFormData{
 			ClientID:            clientID,
 			RedirectURI:         redirectURI,
+			RedirectHost:        redirectHost(redirectURI),
 			CodeChallenge:       codeChallenge,
 			CodeChallengeMethod: codeChallengeMethod,
 			State:               state,
@@ -429,26 +524,8 @@ func (o *OAuthServer) processForm(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, cbURL.String(), http.StatusFound)
 }
 
-// validateCredentials temporarily registers credentials, calls GetStateInstance,
-// then restores the previous state of the store entry.
 func (o *OAuthServer) validateCredentials(ctx context.Context, creds *domain.InstanceCredentials) error {
-	orig, hadOriginal := func() (*domain.InstanceCredentials, bool) {
-		if c, err := o.store.GetCredentials(creds.InstanceID); err == nil {
-			return c, true
-		}
-		return nil, false
-	}()
-
-	o.store.AddInstance(creds)
-	defer func() {
-		if hadOriginal {
-			o.store.AddInstance(orig)
-		} else {
-			o.store.RemoveInstance(creds.InstanceID)
-		}
-	}()
-
-	_, err := o.client.GetStateInstance(ctx, creds.InstanceID)
+	_, err := o.client.GetStateInstance(WithCredentials(ctx, creds), creds.InstanceID)
 	return err
 }
 
@@ -495,6 +572,7 @@ func writeTokenError(w http.ResponseWriter, code, description string) {
 type authorizeFormData struct {
 	ClientID            string
 	RedirectURI         string
+	RedirectHost        string
 	CodeChallenge       string
 	CodeChallengeMethod string
 	State               string

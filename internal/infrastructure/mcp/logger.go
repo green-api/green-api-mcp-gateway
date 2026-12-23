@@ -39,9 +39,9 @@ func maskAPIToken(args map[string]interface{}) map[string]interface{} {
 	// Create a copy to avoid modifying the original
 	masked := make(map[string]interface{})
 	for k, v := range args {
-		if strings.Contains(strings.ToLower(k), "api_token") ||
-			strings.Contains(strings.ToLower(k), "apitoken") ||
-			k == "token" {
+		lower := strings.ToLower(k)
+		if strings.Contains(lower, "token") || strings.Contains(lower, "password") || lower == "code" ||
+			strings.Contains(lower, "base64") {
 			masked[k] = "***"
 		} else {
 			masked[k] = v

@@ -39,12 +39,11 @@ func GetInstanceIDFromContext(ctx context.Context) (uint64, bool) {
 // It supports OAuth 2.0 Bearer tokens, Authorization header (Basic auth), and custom headers
 // (X-Instance-Id + X-Api-Token).
 type ProxyAuthManager struct {
-	client        application.WhatsAppClient
-	fallbackStore application.CredentialStore
-	oauth         *OAuthServer
-	cacheTTL      time.Duration
-	cache         map[string]*cachedCredential
-	cacheMu       sync.RWMutex
+	client   application.WhatsAppClient
+	oauth    *OAuthServer
+	cacheTTL time.Duration
+	cache    map[string]*cachedCredential
+	cacheMu  sync.RWMutex
 }
 
 type cachedCredential struct {
@@ -53,12 +52,11 @@ type cachedCredential struct {
 }
 
 // NewProxyAuthManager creates a new proxy auth manager.
-func NewProxyAuthManager(client application.WhatsAppClient, fallbackStore application.CredentialStore, cacheTTLSeconds int) *ProxyAuthManager {
+func NewProxyAuthManager(client application.WhatsAppClient, cacheTTLSeconds int) *ProxyAuthManager {
 	return &ProxyAuthManager{
-		client:        client,
-		fallbackStore: fallbackStore,
-		cacheTTL:      time.Duration(cacheTTLSeconds) * time.Second,
-		cache:         make(map[string]*cachedCredential),
+		client:   client,
+		cacheTTL: time.Duration(cacheTTLSeconds) * time.Second,
+		cache:    make(map[string]*cachedCredential),
 	}
 }
 
@@ -151,28 +149,7 @@ func (m *ProxyAuthManager) ValidateCredentials(ctx context.Context, creds *domai
 	}
 	m.cacheMu.RUnlock()
 
-	// Add the credentials temporarily to the fallback store for validation
-	originalCreds, hadOriginal := func() (*domain.InstanceCredentials, bool) {
-		if orig, err := m.fallbackStore.GetCredentials(creds.InstanceID); err == nil {
-			return orig, true
-		}
-		return nil, false
-	}()
-
-	// Temporarily add the credentials for validation
-	m.fallbackStore.AddInstance(creds)
-	defer func() {
-		if hadOriginal {
-			// Restore original credentials
-			m.fallbackStore.AddInstance(originalCreds)
-		} else {
-			// Remove the temporary credentials
-			m.fallbackStore.RemoveInstance(creds.InstanceID)
-		}
-	}()
-
-	// Try to call getStateInstance to validate credentials
-	_, err := m.client.GetStateInstance(ctx, creds.InstanceID)
+	_, err := m.client.GetStateInstance(WithCredentials(ctx, creds), creds.InstanceID)
 	if err != nil {
 		return fmt.Errorf("credential validation failed: %w", err)
 	}
@@ -189,7 +166,6 @@ func (m *ProxyAuthManager) ValidateCredentials(ctx context.Context, creds *domai
 }
 
 // GetCredentialsForRequest extracts and validates credentials from a request.
-// Falls back to config-based credentials if no proxy credentials are found.
 func (m *ProxyAuthManager) GetCredentialsForRequest(ctx context.Context, r *http.Request) (*domain.InstanceCredentials, error) {
 	// Fast path: OAuth 2.0 Bearer token — already validated during the OAuth flow.
 	// The Bearer scheme is case-insensitive per RFC 7235.
@@ -204,39 +180,14 @@ func (m *ProxyAuthManager) GetCredentialsForRequest(ctx context.Context, r *http
 		}
 	}
 
-	// Try to extract proxy credentials (Basic auth or custom headers).
 	creds, err := m.ExtractCredentialsFromRequest(r)
-	if err == nil {
-		// Validate the proxy credentials
-		if validateErr := m.ValidateCredentials(ctx, creds); validateErr != nil {
-			return nil, fmt.Errorf("proxy credential validation failed: %w", validateErr)
-		}
-		return creds, nil
+	if err != nil {
+		return nil, err
 	}
-
-	// Fall back to config-based credentials (backward compatibility)
-	// For fallback, we need an instance ID - try to get it from query params or use first available
-	instanceIDStr := r.URL.Query().Get("instance_id")
-	if instanceIDStr == "" {
-		// Use the first available instance from config
-		instances := m.fallbackStore.ListInstances()
-		if len(instances) == 0 {
-			return nil, errors.New("no proxy credentials in request and no config instances available")
-		}
-		instanceIDStr = strconv.FormatUint(instances[0], 10)
+	if err := m.ValidateCredentials(ctx, creds); err != nil {
+		return nil, fmt.Errorf("proxy credential validation failed: %w", err)
 	}
-
-	instanceID, parseErr := strconv.ParseUint(instanceIDStr, 10, 64)
-	if parseErr != nil {
-		return nil, fmt.Errorf("invalid instance_id parameter: %w", parseErr)
-	}
-
-	fallbackCreds, fallbackErr := m.fallbackStore.GetCredentials(instanceID)
-	if fallbackErr != nil {
-		return nil, fmt.Errorf("proxy credentials failed (%v) and fallback failed: %w", err, fallbackErr)
-	}
-
-	return fallbackCreds, nil
+	return creds, nil
 }
 
 // getCacheKey generates a cache key for credentials.
@@ -280,6 +231,13 @@ func (m *ProxyAuthManager) OAuthMetadataHandler() http.HandlerFunc {
 	return m.oauth.MetadataHandler()
 }
 
+func (m *ProxyAuthManager) OAuthRegisterHandler() http.HandlerFunc {
+	if m.oauth == nil {
+		return nil
+	}
+	return m.oauth.RegisterHandler()
+}
+
 // OAuthAuthorizeHandler returns the /authorize handler.
 // Returns nil if no OAuth server is configured.
 func (m *ProxyAuthManager) OAuthAuthorizeHandler() http.HandlerFunc {
@@ -318,13 +276,16 @@ func (m *ProxyAuthManager) ProxyAuthMiddleware() func(http.Handler) http.Handler
 			}
 
 			// Add credentials and instance ID to context for downstream handlers
-			ctx = context.WithValue(ctx, credentialsContextKey, creds)
-			ctx = context.WithValue(ctx, instanceIDContextKey, creds.InstanceID)
-			r = r.WithContext(ctx)
+			r = r.WithContext(WithCredentials(ctx, creds))
 
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func WithCredentials(ctx context.Context, creds *domain.InstanceCredentials) context.Context {
+	ctx = context.WithValue(ctx, credentialsContextKey, creds)
+	return context.WithValue(ctx, instanceIDContextKey, creds.InstanceID)
 }
 
 // GetCredentialsFromContext extracts credentials from request context.

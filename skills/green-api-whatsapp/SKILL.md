@@ -13,12 +13,13 @@ GREEN-API links a regular WhatsApp number to an API, the same way WhatsApp Web l
 
 Skip this section if `whatsapp_*` tools are already available.
 
-- Server URL: `https://mcp.green-api.com/mcp` (Streamable HTTP). Legacy SSE clients use `https://mcp.green-api.com/sse`.
+- Server URL: `https://mcp.green-api.com/mcp` (Streamable HTTP).
 - Claude Code: `claude mcp add --transport http green-api https://mcp.green-api.com/mcp`
 - Clients configured with JSON: `{"mcpServers": {"green-api": {"url": "https://mcp.green-api.com/mcp"}}}`
-- Sign-in: on first use the client opens a GREEN-API page in the browser, where the user enters the instance ID and API token. After that, leave `instance_id` out of tool calls: the signed-in instance is used.
-- Clients without browser sign-in can send the headers `X-Instance-Id` and `X-Api-Token` instead.
-- Do not ask the user to paste the API token into the chat. `whatsapp_connect` exists only for self-hosted servers without sign-in.
+- Sign-in: on first use the client opens a GREEN-API page in the browser, where the user signs in to GREEN-API.
+- Attach an instance once: `whatsapp_connect` returns a link, and the user enters the instance ID and API token on that page. The instance then stays attached for all AI clients signed in to the same account. If a tool answers that no instance is attached, call `whatsapp_connect` and give the user the link.
+- `whatsapp_list_instances` shows the attached instances, `whatsapp_disconnect` detaches one. With one instance attached, leave `instance_id` out of tool calls; with several, pass it.
+- Do not ask the user to paste the API token into the chat.
 
 ## Check the instance first
 
@@ -78,6 +79,7 @@ Before sending the same message to more than a few people, show the user the rec
 
 - Recent messages: `whatsapp_last_incoming_messages` and `whatsapp_last_outgoing_messages` (`minutes`, default 60, max 1440).
 - One chat: `whatsapp_get_chat_history` with a small `count` (default 50, max 100). One message: `whatsapp_get_message`.
+- Original file of a message: `whatsapp_download_file` returns a fresh download link, and for images up to 2 MB also the image itself.
 - Mark as read: `whatsapp_read_chat`.
 - Contacts: `whatsapp_get_contacts`, `whatsapp_get_contact_info`, `whatsapp_get_contact_avatar`.
 

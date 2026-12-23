@@ -12,11 +12,17 @@
 #      In proxy mode the green_api.instances block is unused.
 #
 # All settings can be overridden with environment variables:
+#   GREEN_API_MESSENGER, GREEN_API_PARTNER_URL
 #   GREEN_API_TRANSPORT, GREEN_API_PORT, GREEN_API_BASE_URL
 #   GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, GREEN_API_URL  (stdio shortcut)
 #   GREEN_API_AUTH_MODE, GREEN_API_AUTH_CACHE_TTL
 #   GREEN_API_WEBHOOK_MODE
 #   LOG_LEVEL, LOG_FORMAT
+
+# ─── Messenger ──────────────────────────────────────────────────────────────
+# Tool set this deployment serves: whatsapp (default), telegram, max or instagram. Each messenger runs as
+# its own deployment with instances of that messenger.
+messenger: whatsapp
 
 # ─── MCP Server ─────────────────────────────────────────────────────────────
 server:
@@ -37,21 +43,50 @@ server:
 
 # ─── Authentication ─────────────────────────────────────────────────────────
 auth:
-  # mode: config — use instances from green_api.instances config (default)
-  #       proxy  — extract credentials from HTTP headers (for public server)
+  # mode: config   — use instances from green_api.instances config (default)
+  #       proxy    — extract credentials from HTTP headers (for public server)
+  #       keycloak — MCP clients log in through the Keycloak MCP realm; users attach instances
+  #                  on /instances in the browser (see keycloak / instances below)
   mode: config
   
   # Cache TTL for validated proxy credentials (seconds, proxy mode only)
   cache_ttl: 300  # 5 minutes
 
+  # Extra origins allowed as OAuth redirect_uri (proxy mode). claude.ai, claude.com,
+  # chatgpt.com, chat.openai.com and http loopback (localhost/127.0.0.1, any port) are
+  # always allowed. Env override: GREEN_API_OAUTH_REDIRECT_ALLOWLIST (comma-separated).
+  # oauth_redirect_allowlist:
+  #   - "https://vscode.dev"
+
+  # keycloak mode. Secrets only via env: MCP_CONNECT_CLIENT_SECRET, MCP_SESSION_KEY.
+  # keycloak:
+  #   issuer: "https://keycloak.example.com/realms/mcp"   # KEYCLOAK_ISSUER
+  #   jwks_url: ""      # KEYCLOAK_JWKS_URL, if Keycloak is reached at an internal address (TLS only)
+  #   token_url: ""     # KEYCLOAK_TOKEN_URL, idem, for the instances page (TLS only: carries the client secret)
+  #   resource: "https://mcp.example.com/mcp"   # MCP_RESOURCE_URL: the tokens' audience
+  #   connect_client_id: mcp-connect              # MCP_CONNECT_CLIENT_ID
+  #   page_session_lifetime: 30m                  # MCP_PAGE_SESSION_LIFETIME: how long /instances stays signed in
+
+# ─── Per-user instances (keycloak mode) ─────────────────────────────────────
+# Stored in Redis (persistent, noeviction). INSTANCE_REDIS_URL and INSTANCE_ENCRYPTION_KEYS
+# ("id:base64-32-bytes[,older...]") via env.
+# instances:
+#   redis_cluster: false   # INSTANCE_REDIS_CLUSTER: Redis Cluster; the URL names a seed node (?addr= for more)
+#   allowed_api_hosts: ["api.green-api.com", "*.api.green-api.com", "*.api.greenapi.com"]
+#   default_api_url: "https://api.green-api.com"   # INSTANCE_DEFAULT_API_URL: when the form leaves it empty
+#   max_per_user: 50
+
 # ─── Green API Instances ─────────────────────────────────────────────────────
 green_api:
+  # Partner API host for the Telegram, MAX and Instagram partner tools (partnerApiUrl).
+  # Env: GREEN_API_PARTNER_URL.
+  # partner_api_url: "https://api.green-api.com"
   instances:
     # Primary instance — replace with your real values from console.green-api.com
-    # (Required for auth.mode: config, optional fallback for auth.mode: proxy)
-    - id: 9903959909
+    # (Required for auth.mode: config. In auth.mode: proxy every request must bring its own credentials)
+    - id: 1101000001
       api_token: "YOUR_API_TOKEN_HERE"
-      api_url: "https://api.p03.green-api.com"
+      api_url: "https://api.green-api.com"
 
     # Example second instance (multi-instance support, Phase 2):
     # - id: 1234567890
@@ -70,16 +105,19 @@ green_api:
 #     X-Api-Url: https://api.green-api.com  (optional, defaults to api.green-api.com)
 #
 # Credentials are validated via getStateInstance API call and cached for cache_ttl seconds.
-# Falls back to green_api.instances config if no headers provided (backward compatibility).
+# A request without credentials is refused: green_api.instances is not used in this mode.
 # ────────────────────────────────────────────────────────────────────────────
 
 # ─── Webhook / Notifications ─────────────────────────────────────────────────
 webhook:
-  # mode: polling   — gateway long-polls receiveNotification (no extra infra needed)
-  #        receiver — gateway exposes an HTTP endpoint that your webhook producer POSTs notifications to
-  mode: polling
+  # mode: disabled — notifications stay in the instance queue until an AI client reads them with
+  #                  whatsapp_receive_notification (default)
+  #       polling  — a background loop reads the queue, logs each notification and DELETES it: the
+  #                  tool above and any other program reading this queue will not get them
+  #       receiver — gateway exposes an HTTP endpoint that your webhook producer POSTs notifications to
+  mode: disabled
 
-  # Timeout in seconds for long-poll receiveNotification requests.
+  # Timeout in seconds for long-poll receiveNotification requests (mode: polling).
   polling_timeout: 20
 
   # HTTP port for webhook receiver mode (mode: receiver).

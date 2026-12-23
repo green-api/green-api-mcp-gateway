@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/green-api/green-api-mcp-gateway/internal/application"
 	"github.com/green-api/green-api-mcp-gateway/internal/domain"
+	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/config"
 )
 
@@ -26,6 +28,20 @@ type Client struct {
 	metrics     application.MetricsProvider
 	config      *config.Config
 	httpClient  *http.Client
+	requireUser bool
+	noRedirects bool
+	hints       Hints
+}
+
+var errNoSignedInUser = errors.New("no signed-in GREEN-API account for this request")
+
+func (c *Client) RequireSignedInUser() { c.requireUser = true }
+
+func (c *Client) RefuseRedirects() {
+	c.noRedirects = true
+	c.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 }
 
 // NewClient creates a new HTTP-based Green API client.
@@ -40,10 +56,34 @@ func NewClient(credentials application.CredentialStore, metrics application.Metr
 	}
 }
 
+func (c *Client) credentialsFor(ctx context.Context, instanceID uint64) (*domain.InstanceCredentials, error) {
+	if user, store, ok := infrastructure.UserFromContext(ctx); ok {
+		creds, err := store.Get(ctx, user.Subject, instanceID)
+		if errors.Is(err, domain.ErrInstanceNotAttached) {
+			connect := c.hints.Connect
+			if connect == "" {
+				connect = "whatsapp_connect"
+			}
+			return nil, fmt.Errorf("instance %d: %w; call %s for the link to attach it", instanceID, err, connect)
+		}
+		return creds, err
+	}
+	if creds, ok := infrastructure.GetCredentialsFromContext(ctx); ok {
+		if creds.InstanceID != instanceID {
+			return nil, fmt.Errorf("this session is signed in to instance %d and cannot access instance %d", creds.InstanceID, instanceID)
+		}
+		return creds, nil
+	}
+	if c.requireUser {
+		return nil, errNoSignedInUser
+	}
+	return c.credentials.GetCredentials(instanceID)
+}
+
 // buildURL constructs the full URL for a Green API method call.
 // All requests go to the api_url stored in the instance credentials.
-func (c *Client) buildURL(instanceID uint64, method string) (string, error) {
-	creds, err := c.credentials.GetCredentials(instanceID)
+func (c *Client) buildURL(ctx context.Context, instanceID uint64, method string) (string, error) {
+	creds, err := c.credentialsFor(ctx, instanceID)
 	if err != nil {
 		return "", err
 	}
@@ -62,27 +102,17 @@ func (c *Client) httpRequest(ctx context.Context, httpMethod, url string, body i
 		reqBody = bytes.NewBuffer(data)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, httpMethod, url, reqBody)
+	req, err := newRequest(ctx, httpMethod, url, reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, err
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.httpClient.Do(req)
+	respData, err := c.do(req)
 	if err != nil {
-		return nil, fmt.Errorf("http %s %s: %w", httpMethod, maskURL(url), err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-
-	if resp.StatusCode >= 400 {
-		return nil, &APIError{StatusCode: resp.StatusCode, Body: string(respData)}
+		return nil, err
 	}
 
 	// Empty body (e.g. receiveNotification with no pending message) → return nil.
@@ -91,6 +121,61 @@ func (c *Client) httpRequest(ctx context.Context, httpMethod, url string, body i
 	}
 
 	return json.RawMessage(respData), nil
+}
+
+func newRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return nil, errRequestNotBuilt
+	}
+	return req, nil
+}
+
+func (c *Client) do(req *http.Request) (json.RawMessage, error) {
+	token := tokenOf(req.URL.Path)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, requestFailed(err, token)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, requestFailed(err, token)
+	}
+
+	switch {
+	case c.noRedirects && resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return nil, fmt.Errorf("GREEN-API request got an unexpected redirect (HTTP %d)", resp.StatusCode)
+	case resp.StatusCode >= 400:
+		apiErr := newAPIError(resp.StatusCode, data, token)
+		apiErr.hints = c.hints
+		return nil, apiErr
+	}
+	return data, nil
+}
+
+func tokenOf(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	for i, p := range parts {
+		if strings.HasPrefix(p, "waInstance") && i+2 < len(parts) {
+			if isDigits(parts[i+2]) && i+3 < len(parts) {
+				return parts[i+3]
+			}
+			return parts[i+2]
+		}
+	}
+	return ""
+}
+
+func isDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // multipartFile represents a file to be uploaded as multipart form data.
@@ -123,26 +208,12 @@ func (c *Client) multipartRequest(ctx context.Context, url string, fields map[st
 		return nil, fmt.Errorf("close multipart writer: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &buf)
+	req, err := newRequest(ctx, http.MethodPost, url, &buf)
 	if err != nil {
-		return nil, fmt.Errorf("create multipart request: %w", err)
+		return nil, err
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("multipart request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read multipart response: %w", err)
-	}
-	if resp.StatusCode >= 400 {
-		return nil, &APIError{StatusCode: resp.StatusCode, Body: string(respData)}
-	}
-	return json.RawMessage(respData), nil
+	return c.do(req)
 }
 
 // toStruct unmarshals a JSON raw message into a typed struct.
@@ -192,7 +263,7 @@ func httpMethodFor(method string) string {
 func (c *Client) CallMethod(ctx context.Context, instanceID uint64, method string, body interface{}) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, method)
+	url, err := c.buildURL(ctx, instanceID, method)
 	if err != nil {
 		c.metrics.RecordAPIRequest(method, start, err)
 		return nil, err
@@ -219,7 +290,7 @@ func (c *Client) CallMethod(ctx context.Context, instanceID uint64, method strin
 func (c *Client) GetMethod(ctx context.Context, instanceID uint64, method string) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, method)
+	url, err := c.buildURL(ctx, instanceID, method)
 	if err != nil {
 		c.metrics.RecordAPIRequest(method, start, err)
 		return nil, err
@@ -240,7 +311,7 @@ func (c *Client) GetMethod(ctx context.Context, instanceID uint64, method string
 func (c *Client) SendMessage(ctx context.Context, instanceID uint64, req domain.SendMessageRequest) (*domain.SendMessageResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSendMessage)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSendMessage)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSendMessage, start, err)
 		return nil, err
@@ -259,7 +330,7 @@ func (c *Client) SendMessage(ctx context.Context, instanceID uint64, req domain.
 func (c *Client) SendFileByURL(ctx context.Context, instanceID uint64, req domain.SendFileByURLRequest) (*domain.SendMessageResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSendFileByURL)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSendFileByURL)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSendFileByURL, start, err)
 		return nil, err
@@ -278,7 +349,7 @@ func (c *Client) SendFileByURL(ctx context.Context, instanceID uint64, req domai
 func (c *Client) SendLocation(ctx context.Context, instanceID uint64, req domain.SendLocationRequest) (*domain.SendMessageResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSendLocation)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSendLocation)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSendLocation, start, err)
 		return nil, err
@@ -297,7 +368,7 @@ func (c *Client) SendLocation(ctx context.Context, instanceID uint64, req domain
 func (c *Client) SendContact(ctx context.Context, instanceID uint64, req domain.SendContactRequest) (*domain.SendMessageResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSendContact)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSendContact)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSendContact, start, err)
 		return nil, err
@@ -316,7 +387,7 @@ func (c *Client) SendContact(ctx context.Context, instanceID uint64, req domain.
 func (c *Client) SendPoll(ctx context.Context, instanceID uint64, req domain.SendPollRequest) (*domain.SendMessageResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSendPoll)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSendPoll)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSendPoll, start, err)
 		return nil, err
@@ -335,7 +406,7 @@ func (c *Client) SendPoll(ctx context.Context, instanceID uint64, req domain.Sen
 func (c *Client) ForwardMessages(ctx context.Context, instanceID uint64, req domain.ForwardMessagesRequest) (*domain.ForwardMessagesResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodForwardMessages)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodForwardMessages)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodForwardMessages, start, err)
 		return nil, err
@@ -354,7 +425,7 @@ func (c *Client) ForwardMessages(ctx context.Context, instanceID uint64, req dom
 func (c *Client) EditMessage(ctx context.Context, instanceID uint64, req domain.EditMessageRequest) (*domain.EditMessageResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodEditMessage)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodEditMessage)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodEditMessage, start, err)
 		return nil, err
@@ -373,7 +444,7 @@ func (c *Client) EditMessage(ctx context.Context, instanceID uint64, req domain.
 func (c *Client) DeleteMessage(ctx context.Context, instanceID uint64, req domain.DeleteMessageRequest) error {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodDeleteMessage)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodDeleteMessage)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodDeleteMessage, start, err)
 		return err
@@ -392,7 +463,7 @@ func (c *Client) DeleteMessage(ctx context.Context, instanceID uint64, req domai
 func (c *Client) GetStateInstance(ctx context.Context, instanceID uint64) (*domain.StateInstanceResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetStateInstance)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetStateInstance)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetStateInstance, start, err)
 		return nil, err
@@ -411,7 +482,7 @@ func (c *Client) GetStateInstance(ctx context.Context, instanceID uint64) (*doma
 func (c *Client) GetSettings(ctx context.Context, instanceID uint64) (*domain.SettingsResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetSettings)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetSettings)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetSettings, start, err)
 		return nil, err
@@ -430,7 +501,7 @@ func (c *Client) GetSettings(ctx context.Context, instanceID uint64) (*domain.Se
 func (c *Client) SetSettings(ctx context.Context, instanceID uint64, req domain.SetSettingsRequest) (*domain.SetSettingsResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSetSettings)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSetSettings)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSetSettings, start, err)
 		return nil, err
@@ -449,7 +520,7 @@ func (c *Client) SetSettings(ctx context.Context, instanceID uint64, req domain.
 func (c *Client) GetQR(ctx context.Context, instanceID uint64) (*domain.QRResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetQR)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetQR)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetQR, start, err)
 		return nil, err
@@ -468,7 +539,7 @@ func (c *Client) GetQR(ctx context.Context, instanceID uint64) (*domain.QRRespon
 func (c *Client) CheckWhatsapp(ctx context.Context, instanceID uint64, req domain.CheckWhatsappRequest) (*domain.CheckWhatsappResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodCheckWhatsapp)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodCheckWhatsapp)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodCheckWhatsapp, start, err)
 		return nil, err
@@ -487,7 +558,7 @@ func (c *Client) CheckWhatsapp(ctx context.Context, instanceID uint64, req domai
 func (c *Client) GetContacts(ctx context.Context, instanceID uint64) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetContacts)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetContacts)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetContacts, start, err)
 		return nil, err
@@ -502,7 +573,7 @@ func (c *Client) GetContacts(ctx context.Context, instanceID uint64) (json.RawMe
 func (c *Client) GetContactInfo(ctx context.Context, instanceID uint64, req domain.GetContactInfoRequest) (*domain.ContactInfo, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetContactInfo)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetContactInfo)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetContactInfo, start, err)
 		return nil, err
@@ -522,7 +593,7 @@ func (c *Client) GetContactInfo(ctx context.Context, instanceID uint64, req doma
 func (c *Client) ReceiveNotification(ctx context.Context, instanceID uint64) (*domain.NotificationBody, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodReceiveNotification)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodReceiveNotification)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodReceiveNotification, start, err)
 		return nil, err
@@ -548,7 +619,7 @@ func (c *Client) ReceiveNotification(ctx context.Context, instanceID uint64) (*d
 func (c *Client) DeleteNotification(ctx context.Context, instanceID uint64, receiptID int) error {
 	start := time.Now()
 
-	creds, err := c.credentials.GetCredentials(instanceID)
+	creds, err := c.credentialsFor(ctx, instanceID)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodDeleteNotification, start, err)
 		return err
@@ -572,7 +643,7 @@ func (c *Client) DeleteNotification(ctx context.Context, instanceID uint64, rece
 func (c *Client) CreateGroup(ctx context.Context, instanceID uint64, req domain.CreateGroupRequest) (*domain.CreateGroupResponse, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodCreateGroup)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodCreateGroup)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodCreateGroup, start, err)
 		return nil, err
@@ -591,7 +662,7 @@ func (c *Client) CreateGroup(ctx context.Context, instanceID uint64, req domain.
 func (c *Client) GetGroupData(ctx context.Context, instanceID uint64, groupID string) (*domain.GroupData, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetGroupData)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetGroupData)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetGroupData, start, err)
 		return nil, err
@@ -610,7 +681,7 @@ func (c *Client) GetGroupData(ctx context.Context, instanceID uint64, groupID st
 func (c *Client) AddGroupParticipant(ctx context.Context, instanceID uint64, req domain.GroupParticipantRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodAddGroupParticipant)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodAddGroupParticipant)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodAddGroupParticipant, start, err)
 		return nil, err
@@ -629,7 +700,7 @@ func (c *Client) AddGroupParticipant(ctx context.Context, instanceID uint64, req
 func (c *Client) SetGroupAdmin(ctx context.Context, instanceID uint64, req domain.GroupParticipantRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSetGroupAdmin)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSetGroupAdmin)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSetGroupAdmin, start, err)
 		return nil, err
@@ -648,7 +719,7 @@ func (c *Client) SetGroupAdmin(ctx context.Context, instanceID uint64, req domai
 func (c *Client) RemoveGroupAdmin(ctx context.Context, instanceID uint64, req domain.GroupParticipantRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodRemoveGroupAdmin)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodRemoveGroupAdmin)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodRemoveGroupAdmin, start, err)
 		return nil, err
@@ -667,7 +738,7 @@ func (c *Client) RemoveGroupAdmin(ctx context.Context, instanceID uint64, req do
 func (c *Client) LeaveGroup(ctx context.Context, instanceID uint64, req domain.LeaveGroupRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodLeaveGroup)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodLeaveGroup)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodLeaveGroup, start, err)
 		return nil, err
@@ -686,7 +757,7 @@ func (c *Client) LeaveGroup(ctx context.Context, instanceID uint64, req domain.L
 func (c *Client) GetChatHistory(ctx context.Context, instanceID uint64, req domain.GetChatHistoryRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetChatHistory)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetChatHistory)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetChatHistory, start, err)
 		return nil, err
@@ -705,7 +776,7 @@ func (c *Client) GetChatHistory(ctx context.Context, instanceID uint64, req doma
 func (c *Client) GetMessage(ctx context.Context, instanceID uint64, req domain.GetMessageRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetMessage)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetMessage)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetMessage, start, err)
 		return nil, err
@@ -724,7 +795,7 @@ func (c *Client) GetMessage(ctx context.Context, instanceID uint64, req domain.G
 func (c *Client) LastIncomingMessages(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error) {
 	start := time.Now()
 
-	baseURL, err := c.buildURL(instanceID, domain.MethodLastIncomingMessages)
+	baseURL, err := c.buildURL(ctx, instanceID, domain.MethodLastIncomingMessages)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodLastIncomingMessages, start, err)
 		return nil, err
@@ -744,7 +815,7 @@ func (c *Client) LastIncomingMessages(ctx context.Context, instanceID uint64, mi
 func (c *Client) LastOutgoingMessages(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error) {
 	start := time.Now()
 
-	baseURL, err := c.buildURL(instanceID, domain.MethodLastOutgoingMessages)
+	baseURL, err := c.buildURL(ctx, instanceID, domain.MethodLastOutgoingMessages)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodLastOutgoingMessages, start, err)
 		return nil, err
@@ -760,11 +831,52 @@ func (c *Client) LastOutgoingMessages(ctx context.Context, instanceID uint64, mi
 	return raw, nil
 }
 
+func (c *Client) LastIncomingCalls(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error) {
+	return c.callJournal(ctx, instanceID, domain.MethodLastIncomingCalls, minutes)
+}
+
+func (c *Client) LastOutgoingCalls(ctx context.Context, instanceID uint64, minutes int) (json.RawMessage, error) {
+	return c.callJournal(ctx, instanceID, domain.MethodLastOutgoingCalls, minutes)
+}
+
+func (c *Client) CallsRtcURL(ctx context.Context, instanceID uint64) (string, error) {
+	u, err := c.buildURL(ctx, instanceID, domain.MethodCallsRtc)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case strings.HasPrefix(u, "https://"):
+		return "wss://" + strings.TrimPrefix(u, "https://"), nil
+	case strings.HasPrefix(u, "http://"):
+		return "ws://" + strings.TrimPrefix(u, "http://"), nil
+	}
+	return u, nil
+}
+
+func (c *Client) callJournal(ctx context.Context, instanceID uint64, method string, minutes int) (json.RawMessage, error) {
+	start := time.Now()
+
+	baseURL, err := c.buildURL(ctx, instanceID, method)
+	if err != nil {
+		c.metrics.RecordAPIRequest(method, start, err)
+		return nil, err
+	}
+
+	raw, err := c.httpRequest(ctx, http.MethodGet, fmt.Sprintf("%s?minutes=%d", baseURL, minutes), nil)
+	if err != nil {
+		wrapped := fmt.Errorf("green api %s: %w", method, err)
+		c.metrics.RecordAPIRequest(method, start, wrapped)
+		return nil, wrapped
+	}
+	c.metrics.RecordAPIRequest(method, start, nil)
+	return raw, nil
+}
+
 // ReadChat marks messages in a chat as read.
 func (c *Client) ReadChat(ctx context.Context, instanceID uint64, req domain.ReadChatRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodReadChat)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodReadChat)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodReadChat, start, err)
 		return nil, err
@@ -783,7 +895,7 @@ func (c *Client) ReadChat(ctx context.Context, instanceID uint64, req domain.Rea
 func (c *Client) GetAuthorizationCode(ctx context.Context, instanceID uint64, req domain.GetAuthorizationCodeRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetAuthorizationCode)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetAuthorizationCode)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetAuthorizationCode, start, err)
 		return nil, err
@@ -802,7 +914,7 @@ func (c *Client) GetAuthorizationCode(ctx context.Context, instanceID uint64, re
 func (c *Client) GetContactAvatar(ctx context.Context, instanceID uint64, req domain.GetAvatarRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodGetAvatar)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodGetAvatar)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodGetAvatar, start, err)
 		return nil, err
@@ -821,18 +933,13 @@ func (c *Client) GetContactAvatar(ctx context.Context, instanceID uint64, req do
 func (c *Client) UploadFile(ctx context.Context, instanceID uint64, filename string, fileData []byte) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodUploadFile)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodUploadFile)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodUploadFile, start, err)
 		return nil, err
 	}
 
-	raw, err := c.multipartRequest(ctx, url,
-		map[string]string{},
-		map[string]multipartFile{
-			"file": {Filename: filename, Data: fileData},
-		},
-	)
+	raw, err := c.rawUpload(ctx, url, filename, fileData)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodUploadFile, start, err)
 		return nil, fmt.Errorf("UploadFile: %w", err)
@@ -845,7 +952,7 @@ func (c *Client) UploadFile(ctx context.Context, instanceID uint64, filename str
 func (c *Client) SendFileByUpload(ctx context.Context, instanceID uint64, chatID, caption, filename string, fileData []byte) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodSendFileByUpload)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodSendFileByUpload)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodSendFileByUpload, start, err)
 		return nil, err
@@ -871,7 +978,7 @@ func (c *Client) SendFileByUpload(ctx context.Context, instanceID uint64, chatID
 func (c *Client) RemoveGroupParticipant(ctx context.Context, instanceID uint64, req domain.GroupParticipantRequest) (json.RawMessage, error) {
 	start := time.Now()
 
-	url, err := c.buildURL(instanceID, domain.MethodRemoveGroupParticipant)
+	url, err := c.buildURL(ctx, instanceID, domain.MethodRemoveGroupParticipant)
 	if err != nil {
 		c.metrics.RecordAPIRequest(domain.MethodRemoveGroupParticipant, start, err)
 		return nil, err

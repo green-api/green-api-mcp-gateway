@@ -20,13 +20,50 @@
 
 ---
 
-MCP-шлюз для GREEN-API WhatsApp. Позволяет агентам ИИ (Claude Desktop, OpenClaw, Cursor и другие) отправлять сообщения, управлять инстансами и получать уведомления через WhatsApp, используя [Model Context Protocol](https://modelcontextprotocol.io).
+MCP-шлюз для GREEN-API WhatsApp, Telegram, MAX и Instagram. Позволяет агентам ИИ (Claude Desktop, OpenClaw, Cursor и другие) отправлять сообщения, управлять инстансами и получать уведомления, используя [Model Context Protocol](https://modelcontextprotocol.io).
 
 ## Функциональные возможности
 
-Отправка текстовых сообщений, файлов по URL, геолокаций, контактов и опросов. Пересылка и редактирование сообщений. Создание групп, получение данных о группах, добавление и удаление участников. Проверка номеров телефонов на наличие WhatsApp, получение списка контактов и информации о них. Получение статуса и настроек инстанса, генерация QR-кода для авторизации. Получение входящих уведомлений через метод длинных опросов (polling) или HTTP-вебхуки (receiver). Создание и удаление инстансов. Поддержка работы с несколькими инстансами в рамках одного шлюза. Готовые шаблоны для распространенных сценариев (клиентская поддержка, рассылки). Метрики Prometheus и интеграция с OpenTelemetry.
+Отправка текстовых сообщений, файлов по URL, геолокаций, контактов и опросов. Пересылка и редактирование сообщений. Создание групп, получение данных о группах, добавление и удаление участников. Проверка номеров телефонов на наличие WhatsApp, получение списка контактов и информации о них. Получение статуса и настроек инстанса, генерация QR-кода для авторизации. Скачивание оригиналов файлов из сообщений. Голосовые звонки: совершение и приём. Получение входящих уведомлений. Создание и удаление инстансов. Поддержка работы с несколькими инстансами в рамках одного шлюза. Готовые шаблоны для распространенных сценариев (клиентская поддержка, рассылки). Метрики Prometheus и интеграция с OpenTelemetry.
 
-С инструкцией по подключению MCP сервера можно ознакомиться [на нашем сайте](https://green-api.com/docs/integration/mcp/integration-setup/)
+## Готовые серверы
+
+GREEN-API держит этот шлюз для каждого мессенджера (Streamable HTTP). Устанавливать ничего не нужно:
+
+| Мессенджер | Адрес |
+|---|---|
+| WhatsApp | `https://mcp.green-api.com/mcp` |
+| Telegram | `https://mcp-telegram.green-api.com/mcp` |
+| MAX | `https://mcp-max.green-api.com/mcp` |
+| Instagram | `https://mcp-instagram.green-api.com/mcp` |
+
+1. Добавьте адрес в ИИ-клиент как удалённый MCP-сервер или пользовательский коннектор. Поле OAuth Client ID оставьте пустым.
+2. Войдите в свой аккаунт GREEN-API.
+3. Попросите ассистента подключить инстанс. Он даст ссылку, по которой один раз нужно ввести ID инстанса и API-токен.
+
+См. также [инструкцию по подключению](https://green-api.com/docs/integration/mcp/integration-setup/). Скиллы для ИИ-агентов: [WhatsApp](skills/green-api-whatsapp/SKILL.md), [Telegram](skills/green-api-telegram/SKILL.md), [MAX](skills/green-api-max/SKILL.md).
+
+## Telegram, MAX и Instagram
+
+Тот же бинарный файл работает с API GREEN-API для [Telegram](https://green-api.com/telegram/docs/api/), [MAX](https://green-api.com/v3/docs/api/) и [Instagram](https://green-api.com/instagram/docs/api/) (бета). Параметр `messenger` (`GREEN_API_MESSENGER`) выбирает набор инструментов для запущенного сервера:
+
+| `messenger` | Инструменты |
+|---|---|
+| `whatsapp` (по умолчанию) | инструменты WhatsApp, перечислены ниже |
+| `telegram` | 61 инструмент с префиксом `telegram_` |
+| `max` | 64 инструмента с префиксом `max_` |
+| `instagram` | 63 инструмента с префиксом `instagram_` |
+
+```bash
+export GREEN_API_MESSENGER=telegram
+export GREEN_API_INSTANCE_ID=4100000001
+export GREEN_API_TOKEN=your_token
+export GREEN_API_URL=https://4100.api.green-api.com   # apiUrl со страницы инстанса
+./green-api-mcp-gateway
+```
+
+- **Telegram и MAX:** привязка аккаунта, сообщения, файлы, опросы, реакции, история чатов, уведомления, группы, контакты, настройки и партнёрские методы.
+- **Instagram:** чаты Direct, посты, карусели и Reels, комментарии и лайки. Вход в аккаунт по логину и паролю или через браузерное расширение GREEN-API, QR-кода нет.
 
 ## Архитектура
 
@@ -47,8 +84,12 @@ internal/
       resources.go           — ресурсы MCP
       prompts.go             — промпты MCP
     webhook/
-      bridge.go              — мост для длинных опросов (polling)
+      bridge.go              — мост для длинных опросов (polling), по умолчанию выключен
       receiver.go            — HTTP-приемник (receiver)
+    keycloak/                — вход через Keycloak и страница инстансов
+    instancestore/           — подключённые инстансы в Redis
+    callvoice/               — звук для голосовых звонков
+  messenger/                 — наборы инструментов Telegram, MAX и Instagram
 ```
 
 ## Сборка
@@ -57,7 +98,7 @@ internal/
 go build -o green-api-mcp-gateway ./cmd/server
 ```
 
-Требуется Go 1.25+.
+Требуется Go 1.26+.
 
 ## Транспорты и эндпоинты
 
@@ -82,6 +123,11 @@ go build -o green-api-mcp-gateway ./cmd/server
 - `GET /authorize` — форма авторизации для браузера
 - `POST /token` — обмен токенов
 
+В режиме `auth.mode: keycloak` шлюз проверяет токены Keycloak вместо собственного OAuth-сервера (см. «Режим Keycloak»):
+
+- `GET /.well-known/oauth-protected-resource` (и `/.well-known/oauth-protected-resource/mcp`) — метаданные RFC 9728 с адресом Keycloak
+- `/instances` — страница инстансов, открывается по ссылке из `whatsapp_connect`
+
 ## Конфигурация
 
 ### Через YAML
@@ -92,7 +138,7 @@ server:
   port: 8090
 
 auth:
-  mode: config       # config | proxy
+  mode: config       # config | proxy | keycloak
   cache_ttl: 300     # секунды (только для режима proxy)
 
 green_api:
@@ -102,8 +148,7 @@ green_api:
       api_url: "https://api.green-api.com"
 
 webhook:
-  mode: polling
-  polling_timeout: 20
+  mode: disabled     # disabled | polling | receiver
 
 rate_limit:
   requests_per_second: 10
@@ -126,11 +171,23 @@ logging:
 - `GREEN_API_TRANSPORT` — транспорт: `stdio`, `sse`, `http` или `hybrid`
 - `GREEN_API_PORT` — HTTP-порт (по умолчанию `8090`)
 - `GREEN_API_BASE_URL` — публичный базовый URL (используется для эмиттера/редиректов OAuth, например, `https://mcp.example.com`)
-- `GREEN_API_AUTH_MODE` — `config` или `proxy`
+- `GREEN_API_AUTH_MODE` — `config`, `proxy` или `keycloak`
 - `GREEN_API_AUTH_CACHE_TTL` — время жизни (TTL) кэша учетных данных для proxy-авторизации (в секундах)
-- `GREEN_API_WEBHOOK_MODE` — `polling` или `receiver`
+- `GREEN_API_WEBHOOK_MODE` — `disabled` (по умолчанию), `polling` или `receiver`. Режим `polling` удаляет каждое уведомление из очереди инстанса после записи в лог, поэтому `whatsapp_receive_notification` и другие программы, читающие очередь, их не получат
+- `GREEN_API_MESSENGER` — `whatsapp` (по умолчанию), `telegram`, `max` или `instagram`
+- `GREEN_API_PARTNER_URL` — адрес партнёрского API для инструментов Telegram, MAX и Instagram (по умолчанию `https://api.green-api.com`)
 - `LOG_LEVEL` — уровень логирования
 - `LOG_FORMAT` — `text` или `json`
+
+### Режим Keycloak
+
+`auth.mode: keycloak` включает вход через ваш сервер Keycloak. Работает только Streamable HTTP на `/mcp`. Данные инстанса пользователь вводит на странице в браузере, а не в ИИ-клиенте, и они доступны всем его ИИ-клиентам:
+
+- `whatsapp_connect` возвращает ссылку на страницу инстансов;
+- `whatsapp_list_instances` показывает подключённые инстансы;
+- `whatsapp_disconnect` отключает инстанс.
+
+API-токены хранятся в Redis в зашифрованном виде. Redis должен быть постоянным (AOF и RDB, `maxmemory-policy noeviction`), а ключи шифрования нужно хранить отдельно: без них сохранённые токены не прочитать. `green_api.instances` в этом режиме не используется. Все настройки перечислены в `config/config.example.yaml`, переменные окружения и адреса для клиента Keycloak описаны в [английской версии](README.md#keycloak-mode).
 
 ## Запуск
 
@@ -197,6 +254,7 @@ docker run --rm -i \
 - `whatsapp_forward_messages` — пересылка сообщений
 - `whatsapp_edit_message` — редактирование сообщения
 - `whatsapp_delete_message` — удаление сообщения
+- `whatsapp_download_file` — оригинал файла из сообщения: свежая ссылка, а для изображений до 2 МБ ещё и само изображение
 
 ### Инстанс
 
@@ -227,11 +285,23 @@ docker run --rm -i \
 - `whatsapp_remove_group_participant` — удаление участника из группы
 - `whatsapp_leave_group` — выход из группы
 
+### Звонки
+
+- `whatsapp_make_call` — голосовой звонок; если передать `audio_url` (Ogg/Opus в режиме Opus low-delay), сервер проиграет запись после ответа и завершит звонок
+- `whatsapp_accept_call` — принять входящий звонок
+- `whatsapp_reject_call` — отклонить входящий звонок
+- `whatsapp_end_call` — завершить текущий звонок
+- `whatsapp_get_call_state` — состояние текущего звонка и причина завершения последнего
+- `whatsapp_last_incoming_calls` — журнал входящих звонков
+- `whatsapp_last_outgoing_calls` — журнал исходящих звонков
+- `whatsapp_get_call_recording` — запись завершённого звонка
+
 ### Уведомления
 
 [*Ссылка на документацию*](https://green-api.com/docs/integration/mcp/tools/#_6)
 
 - `whatsapp_receive_notification` — получение входящего уведомления (long-poll)
+- `whatsapp_delete_notification` — удаление обработанного уведомления из очереди
 
 ### Партнёрские методы
 

@@ -45,8 +45,22 @@ const (
 	MethodLastIncomingMessages = "lastIncomingMessages"
 	MethodLastOutgoingMessages = "lastOutgoingMessages"
 	MethodReadChat             = "readChat"
+	MethodDownloadFile         = "downloadFile"
 
 	// File upload
 	MethodUploadFile       = "uploadFile"
 	MethodSendFileByUpload = "sendFileByUpload"
+)
+
+const (
+	MethodCallsDial          = "callsDial"
+	MethodCallsAccept        = "callsAccept"
+	MethodCallsReject        = "callsReject"
+	MethodCallsHangUp        = "callsHangUp"
+	MethodCallsState         = "callsState"
+	MethodCallsGetIceServers = "callsGetIceServers"
+	MethodCallsRtc           = "callsRtc"
+	MethodGetCallRecording   = "getCallRecording"
+	MethodLastIncomingCalls  = "lastIncomingCalls"
+	MethodLastOutgoingCalls  = "lastOutgoingCalls"
 )

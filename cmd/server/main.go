@@ -21,6 +21,7 @@ import (
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/monitoring"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/ratelimit"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/webhook"
+	"github.com/green-api/green-api-mcp-gateway/internal/messenger"
 )
 
 // version is injected at build time via -ldflags "-X main.version=<tag>".
@@ -49,6 +50,14 @@ func main() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
+	selected, err := messenger.Lookup(cfg.Messenger)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if selected != nil {
+		log.Printf("messenger: %s (%s* tools)", selected.DisplayName, selected.ToolPrefix)
+	}
+
 	// --- Configure logger ---
 	if cfg.Logging.Format == "json" {
 		log.SetFlags(0)
@@ -56,6 +65,10 @@ func main() {
 
 	// --- Credential store (application port, infrastructure adapter) ---
 	credentialStore := infrastructure.NewCredentialManager()
+	if cfg.Auth.Mode == "keycloak" && len(cfg.GreenAPI.Instances) > 0 {
+		log.Printf("keycloak mode: ignoring %d configured green_api.instances (users attach their own)", len(cfg.GreenAPI.Instances))
+		cfg.GreenAPI.Instances = nil
+	}
 	for _, inst := range cfg.GreenAPI.Instances {
 		credentialStore.AddInstance(&domain.InstanceCredentials{
 			InstanceID: inst.ID,
@@ -65,7 +78,7 @@ func main() {
 		log.Printf("loaded instance %d → %s", inst.ID, inst.APIURL)
 	}
 
-	if len(cfg.GreenAPI.Instances) == 0 {
+	if len(cfg.GreenAPI.Instances) == 0 && cfg.Auth.Mode != "keycloak" {
 		log.Println("warning: no Green API instances configured — running without instances")
 		log.Println("  set GREEN_API_INSTANCE_ID + GREEN_API_TOKEN env vars, or use --config flag")
 	}
@@ -94,6 +107,9 @@ func main() {
 
 	// --- WhatsApp client (HTTP-based adapter implementing application.WhatsAppClient) ---
 	apiClient := greenapi.NewClient(credentialStore, metricsProvider, cfg)
+	if selected != nil {
+		apiClient.SetHints(messenger.Hints(*selected))
+	}
 
 	// --- MCP server (infrastructure adapter implementing application.MCPTransport) ---
 	// --- Rate Limiter ---
@@ -106,8 +122,37 @@ func main() {
 		})
 	}
 
-	server := mcpserver.NewServer(credentialStore, apiClient, metricsProvider, rateLimiter, version)
+	var serverOpts []mcpserver.ServerOption
+	var kc *keycloakMode
+	if cfg.Auth.Mode == "keycloak" {
+		switch cfg.Server.Transport {
+		case "http":
+		case "hybrid":
+			log.Printf("keycloak mode: transport hybrid serves Streamable HTTP (/mcp) only, without legacy SSE")
+			cfg.Server.Transport = "http"
+		default:
+			log.Fatalf("auth mode keycloak serves Streamable HTTP only: set transport http (or hybrid)")
+		}
+		var err error
+		if kc, err = setupKeycloak(ctx, cfg, apiClient, selected); err != nil {
+			log.Fatalf("keycloak mode: %v", err)
+		}
+		defer kc.shutdown()
+		apiClient.RequireSignedInUser()
+		apiClient.RefuseRedirects()
+		serverOpts = append(serverOpts, mcpserver.WithUserInstances(kc.store, kc.connectURL))
+		log.Printf("keycloak mode — issuer %s, resource %s, instances page %s",
+			cfg.Auth.Keycloak.Issuer, cfg.Auth.Keycloak.Resource, kc.pageURL)
+	}
+
+	if selected != nil {
+		serverOpts = append(serverOpts, mcpserver.WithMessenger(*selected, apiClient))
+	}
+	server := mcpserver.NewServer(credentialStore, apiClient, metricsProvider, rateLimiter, version, serverOpts...)
 	server.SetTLS(cfg.Server.TLS)
+	if selected != nil && len(cfg.GreenAPI.Instances) == 1 && cfg.Auth.Mode == "config" {
+		server.SetDefaultInstance(cfg.GreenAPI.Instances[0].ID)
+	}
 
 	// --- Webhook Bridge (optional, polling mode) ---
 
@@ -118,8 +163,13 @@ func main() {
 			instanceID, n.ReceiptID)
 	}
 
-	switch cfg.Webhook.Mode {
-	case "polling":
+	webhookMode := cfg.Webhook.Mode
+	if selected != nil && webhookMode != "" && webhookMode != config.WebhookModeDisabled {
+		log.Printf("%s: webhook bridge off, %sreceive_notification reads the queue", selected.DisplayName, selected.ToolPrefix)
+		webhookMode = config.WebhookModeDisabled
+	}
+	switch webhookMode {
+	case config.WebhookModePolling:
 		if len(cfg.GreenAPI.Instances) == 0 {
 			log.Println("webhook polling mode: no instances configured — bridge idle")
 			break
@@ -135,9 +185,9 @@ func main() {
 			log.Printf("warning: webhook bridge failed to start: %v", err)
 		} else {
 			defer bridge.Stop()
-			log.Println("webhook bridge started (polling mode)")
+			log.Println("webhook bridge started (polling mode): it deletes every notification from the instance queue after logging it")
 		}
-	case "receiver":
+	case config.WebhookModeReceiver:
 		receiverPort := cfg.Webhook.ReceiverPort
 		if receiverPort == 0 {
 			receiverPort = 8091
@@ -168,6 +218,21 @@ func main() {
 		issuerURL = fmt.Sprintf("%s://localhost:%d", scheme, cfg.Server.Port)
 	}
 
+	var httpAuth mcpserver.HTTPAuth
+	switch cfg.Auth.Mode {
+	case "keycloak":
+		httpAuth = kc.auth
+	case "proxy":
+		proxyAuth := infrastructure.NewProxyAuthManager(apiClient, cfg.Auth.CacheTTL)
+		oauthSrv := infrastructure.NewOAuthServer(issuerURL, apiClient, credentialStore)
+		if err := oauthSrv.SetRedirectAllowlist(cfg.Auth.OAuthRedirectAllowlist); err != nil {
+			log.Fatalf("OAuth config error: %v", err)
+		}
+		proxyAuth.SetOAuthServer(oauthSrv)
+		log.Printf("OAuth 2.0 enabled — issuer: %s", issuerURL)
+		httpAuth = server.ProxyHTTPAuth(proxyAuth)
+	}
+
 	switch cfg.Server.Transport {
 	case "stdio", "":
 		if err := server.ServeStdio(ctx); err != nil {
@@ -175,54 +240,31 @@ func main() {
 		}
 	case "sse":
 		log.Printf("starting SSE server on port %d (auth mode: %s)", cfg.Server.Port, cfg.Auth.Mode)
-
-		if cfg.Auth.Mode == "proxy" {
-			proxyAuth := infrastructure.NewProxyAuthManager(apiClient, credentialStore, cfg.Auth.CacheTTL)
-			oauthSrv := infrastructure.NewOAuthServer(issuerURL, apiClient, credentialStore)
-			proxyAuth.SetOAuthServer(oauthSrv)
-			log.Printf("OAuth 2.0 enabled — issuer: %s", issuerURL)
-
-			if err := server.ServeSSEWithAuth(ctx, cfg.Server.Port, proxyAuth); err != nil {
-				log.Fatalf("SSE server with proxy auth error: %v", err)
+		if httpAuth != nil {
+			if err := server.ServeSSEWithAuth(ctx, cfg.Server.Port, httpAuth); err != nil {
+				log.Fatalf("SSE server with %s auth error: %v", cfg.Auth.Mode, err)
 			}
-		} else {
-			// Traditional config-based auth
-			if err := server.ServeSSE(ctx, cfg.Server.Port); err != nil {
-				log.Fatalf("SSE server error: %v", err)
-			}
+		} else if err := server.ServeSSE(ctx, cfg.Server.Port); err != nil {
+			log.Fatalf("SSE server error: %v", err)
 		}
 	case "http":
 		log.Printf("starting Streamable HTTP server on port %d (auth mode: %s)", cfg.Server.Port, cfg.Auth.Mode)
-
-		if cfg.Auth.Mode == "proxy" {
-			proxyAuth := infrastructure.NewProxyAuthManager(apiClient, credentialStore, cfg.Auth.CacheTTL)
-			oauthSrv := infrastructure.NewOAuthServer(issuerURL, apiClient, credentialStore)
-			proxyAuth.SetOAuthServer(oauthSrv)
-			log.Printf("OAuth 2.0 enabled — issuer: %s", issuerURL)
-
-			if err := server.ServeStreamableHTTPWithAuth(ctx, cfg.Server.Port, proxyAuth); err != nil {
-				log.Fatalf("Streamable HTTP server with proxy auth error: %v", err)
+		if httpAuth != nil {
+			if err := server.ServeStreamableHTTPWithAuth(ctx, cfg.Server.Port, httpAuth); err != nil {
+				log.Fatalf("Streamable HTTP server with %s auth error: %v", cfg.Auth.Mode, err)
 			}
-		} else {
-			if err := server.ServeStreamableHTTP(ctx, cfg.Server.Port); err != nil {
-				log.Fatalf("Streamable HTTP server error: %v", err)
-			}
+		} else if err := server.ServeStreamableHTTP(ctx, cfg.Server.Port); err != nil {
+			log.Fatalf("Streamable HTTP server error: %v", err)
 		}
 	case "hybrid":
 		log.Printf("starting hybrid SSE+HTTP server on port %d (auth mode: %s)", cfg.Server.Port, cfg.Auth.Mode)
-
-		if cfg.Auth.Mode == "proxy" {
-			proxyAuth := infrastructure.NewProxyAuthManager(apiClient, credentialStore, cfg.Auth.CacheTTL)
-			oauthSrv := infrastructure.NewOAuthServer(issuerURL, apiClient, credentialStore)
-			proxyAuth.SetOAuthServer(oauthSrv)
-			log.Printf("OAuth 2.0 enabled — issuer: %s", issuerURL)
-
-			if err := server.ServeHybridWithAuth(ctx, cfg.Server.Port, proxyAuth); err != nil {
-				log.Fatalf("hybrid server with proxy auth error: %v", err)
+		if httpAuth != nil {
+			if err := server.ServeHybridWithAuth(ctx, cfg.Server.Port, httpAuth); err != nil {
+				log.Fatalf("hybrid server with %s auth error: %v", cfg.Auth.Mode, err)
 			}
 		} else {
 			// Hybrid without auth: same port, both transports, no credential injection.
-			log.Println("warning: hybrid mode without proxy auth — using config-based instances only")
+			log.Println("warning: hybrid mode without auth — using config-based instances only")
 			if err := server.ServeSSE(ctx, cfg.Server.Port); err != nil {
 				log.Fatalf("hybrid server error: %v", err)
 			}

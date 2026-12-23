@@ -11,11 +11,14 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/green-api/green-api-mcp-gateway/internal/application"
+	"github.com/green-api/green-api-mcp-gateway/internal/domain"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure"
+	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/callvoice"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/config"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/ratelimit"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -24,18 +27,38 @@ import (
 
 // Server wraps the mcp-go MCP server with Green API tooling.
 type Server struct {
-	mcp         *mcpgo.MCPServer
-	credentials application.CredentialStore
-	client      application.WhatsAppClient
-	metrics     application.MetricsProvider
-	rateLimiter *ratelimit.Limiter
-	logger      *slog.Logger
-	tlsCfg      config.TLSConfig
-	toolIcon    *mcp.Icon
+	mcp               *mcpgo.MCPServer
+	credentials       application.CredentialStore
+	client            application.WhatsAppClient
+	metrics           application.MetricsProvider
+	rateLimiter       *ratelimit.Limiter
+	logger            *slog.Logger
+	tlsCfg            config.TLSConfig
+	toolIcon          *mcp.Icon
+	announcer         *callvoice.Announcer
+	files             *http.Client
+	messenger         *Messenger
+	api               application.MessengerClient
+	defaultInstanceID uint64
+	userInstances     application.UserInstanceStore
+	connectURL        ConnectURLFunc
+	stateless         bool
+}
+
+type ConnectURLFunc func(subject string) (string, error)
+
+type ServerOption func(*Server)
+
+func WithUserInstances(store application.UserInstanceStore, connectURL ConnectURLFunc) ServerOption {
+	return func(s *Server) {
+		s.userInstances = store
+		s.connectURL = connectURL
+		s.stateless = true
+	}
 }
 
 // NewServer creates a new MCP server with all Green API tools registered.
-func NewServer(credentials application.CredentialStore, client application.WhatsAppClient, metrics application.MetricsProvider, rateLimiter *ratelimit.Limiter, version string) *Server {
+func NewServer(credentials application.CredentialStore, client application.WhatsAppClient, metrics application.MetricsProvider, rateLimiter *ratelimit.Limiter, version string, opts ...ServerOption) *Server {
 	jsonHandler := slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})
@@ -62,6 +85,15 @@ func NewServer(credentials application.CredentialStore, client application.Whats
 		rateLimiter: rateLimiter,
 		logger:      logger,
 		toolIcon:    resolveToolIcon(),
+		announcer:   callvoice.NewAnnouncer(client, logger),
+		files:       callvoice.NewFetchClient(),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	if s.messenger != nil {
+		s.registerMessenger(version)
+		return s
 	}
 	registerTools(s)
 	registerResources(s)
@@ -87,14 +119,24 @@ func resolveToolIcon() *mcp.Icon {
 
 // addTool registers a tool and wraps its handler with rate limiting + metrics instrumentation.
 // It automatically injects the GREEN-API icon into the tool metadata when configured.
-func (s *Server) addTool(tool mcp.Tool, handler mcpgo.ToolHandlerFunc) {
-	applySubmissionReviewHints(&tool)
-	applyToolTitle(&tool)
-	applyWidgetToolMeta(&tool)
+func (s *Server) addTool(tool mcp.Tool, handler mcpgo.ToolHandlerFunc, opts ...func(*mcp.Tool)) {
+	if s.messenger == nil {
+		applySubmissionReviewHints(&tool)
+		if s.userInstances != nil && tool.Name == "whatsapp_disconnect" {
+			destructive := true
+			tool.Annotations.DestructiveHint = &destructive
+		}
+		applyToolTitle(&tool)
+		applyWidgetToolMeta(&tool)
+	}
+	for _, opt := range opts {
+		opt(&tool)
+	}
 	if s.toolIcon != nil {
 		tool.Icons = append(tool.Icons, *s.toolIcon)
 	}
 	toolName := tool.Name
+	_, takesInstance := tool.InputSchema.Properties["instance_id"]
 	s.mcp.AddTool(tool, mcpgo.ToolHandlerFunc(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// Generate unique request ID
 		requestID := generateRequestID()
@@ -104,12 +146,11 @@ func (s *Server) addTool(tool mcp.Tool, handler mcpgo.ToolHandlerFunc) {
 		// Log the request
 		logToolRequest(s.logger, toolName, instanceID, args, requestID)
 
-		// Rate limit check: extract instance_id from arguments
-		if s.rateLimiter != nil && instanceID > 0 {
-			if err := s.rateLimiter.Allow(instanceID); err != nil {
-				logRateLimit(s.logger, toolName, instanceID)
-				s.metrics.RecordRateLimit(instanceID)
-				return mcp.NewToolResultError(fmt.Sprintf("Rate limit exceeded for instance %d. %s", instanceID, err.Error())), nil
+		if limitID := s.rateLimitInstance(ctx, req, instanceID, takesInstance); limitID > 0 {
+			if err := s.rateLimiter.Allow(limitID); err != nil {
+				logRateLimit(s.logger, toolName, limitID)
+				s.metrics.RecordRateLimit(limitID)
+				return mcp.NewToolResultError(fmt.Sprintf("Rate limit exceeded for instance %d. %s", limitID, err.Error())), nil
 			}
 		}
 
@@ -129,22 +170,62 @@ func (s *Server) addTool(tool mcp.Tool, handler mcpgo.ToolHandlerFunc) {
 	}))
 }
 
+func (s *Server) rateLimitInstance(ctx context.Context, req mcp.CallToolRequest, named uint64, takesInstance bool) uint64 {
+	if s.rateLimiter == nil {
+		return 0
+	}
+	user, store, ok := infrastructure.UserFromContext(ctx)
+	if !ok {
+		return named
+	}
+	if !takesInstance {
+		return 0
+	}
+	named = 0
+	if _, given := req.GetArguments()["instance_id"]; given {
+		f, err := req.RequireFloat("instance_id")
+		if err != nil {
+			return 0
+		}
+		if named, err = instanceIDFromNumber(f); err != nil {
+			return 0
+		}
+	}
+	attached, err := store.List(ctx, user.Subject)
+	if err != nil {
+		return 0
+	}
+	if named == 0 && len(attached) == 1 {
+		return attached[0].InstanceID
+	}
+	if slices.ContainsFunc(attached, func(a domain.AttachedInstance) bool { return a.InstanceID == named }) {
+		return named
+	}
+	return 0
+}
+
 func applySubmissionReviewHints(tool *mcp.Tool) {
 	readOnlyTools := map[string]bool{
 		"whatsapp_check_whatsapp":         true,
+		"whatsapp_download_file":          true,
 		"whatsapp_get_authorization_code": true,
+		"whatsapp_get_call_recording":     true,
+		"whatsapp_get_call_state":         true,
 		"whatsapp_get_chat_history":       true,
 		"whatsapp_get_contact_avatar":     true,
 		"whatsapp_get_contact_info":       true,
 		"whatsapp_get_contacts":           true,
 		"whatsapp_get_group_data":         true,
 		"whatsapp_get_instances":          true,
+		"whatsapp_list_instances":         true,
 		"whatsapp_get_message":            true,
 		"whatsapp_get_qr":                 true,
 		"whatsapp_get_settings":           true,
 		"whatsapp_get_state":              true,
 		"whatsapp_get_wa_settings":        true,
+		"whatsapp_last_incoming_calls":    true,
 		"whatsapp_last_incoming_messages": true,
+		"whatsapp_last_outgoing_calls":    true,
 		"whatsapp_last_outgoing_messages": true,
 		"whatsapp_receive_notification":   true,
 	}
@@ -157,9 +238,12 @@ func applySubmissionReviewHints(tool *mcp.Tool) {
 		"whatsapp_delete_message":           true,
 		"whatsapp_delete_notification":      true,
 		"whatsapp_edit_message":             true,
+		"whatsapp_end_call":                 true,
 		"whatsapp_forward_messages":         true,
 		"whatsapp_leave_group":              true,
 		"whatsapp_logout":                   true,
+		"whatsapp_make_call":                true,
+		"whatsapp_reject_call":              true,
 		"whatsapp_remove_group_admin":       true,
 		"whatsapp_remove_group_participant": true,
 		"whatsapp_send_contact":             true,
@@ -187,6 +271,7 @@ func applySubmissionReviewHints(tool *mcp.Tool) {
 var toolTitles = map[string]string{
 	"whatsapp_connect":                  "Connect Instance",
 	"whatsapp_disconnect":               "Disconnect Instance",
+	"whatsapp_list_instances":           "List Attached Instances",
 	"whatsapp_send_message":             "Send Message",
 	"whatsapp_send_file":                "Send File by URL",
 	"whatsapp_upload_file":              "Upload File",
@@ -215,6 +300,7 @@ var toolTitles = map[string]string{
 	"whatsapp_get_wa_settings":          "Get WhatsApp Account Settings",
 	"whatsapp_get_chat_history":         "Get Chat History",
 	"whatsapp_get_message":              "Get Message",
+	"whatsapp_download_file":            "Download File",
 	"whatsapp_last_incoming_messages":   "Get Recent Incoming Messages",
 	"whatsapp_last_outgoing_messages":   "Get Recent Outgoing Messages",
 	"whatsapp_read_chat":                "Mark Chat as Read",
@@ -226,6 +312,14 @@ var toolTitles = map[string]string{
 	"whatsapp_create_instance":          "Create Partner Instance",
 	"whatsapp_delete_instance":          "Delete Partner Instance",
 	"whatsapp_get_instances":            "List Partner Instances",
+	"whatsapp_make_call":                "Make Call",
+	"whatsapp_accept_call":              "Accept Call",
+	"whatsapp_reject_call":              "Reject Call",
+	"whatsapp_end_call":                 "End Call",
+	"whatsapp_get_call_state":           "Get Call State",
+	"whatsapp_last_incoming_calls":      "Get Recent Incoming Calls",
+	"whatsapp_last_outgoing_calls":      "Get Recent Outgoing Calls",
+	"whatsapp_get_call_recording":       "Get Call Recording",
 }
 
 func applyToolTitle(tool *mcp.Tool) {
@@ -283,12 +377,37 @@ func faviconHandler() http.HandlerFunc {
 }
 
 // mcpContextFunc returns a context function that propagates the authenticated
-// instance ID from the HTTP request context into the MCP tool handler context.
+// instance ID and the public base URL of this request from the HTTP request
+// context into the MCP tool/resource handler context.
 func mcpContextFunc(ctx context.Context, r *http.Request) context.Context {
+	ctx = context.WithValue(ctx, publicBaseURLKey{}, requestBaseURL(r))
 	if id, ok := infrastructure.GetInstanceIDFromContext(r.Context()); ok {
 		return context.WithValue(ctx, infrastructure.AuthInstanceIDKey, id)
 	}
 	return ctx
+}
+
+type publicBaseURLKey struct{}
+
+func requestBaseURL(r *http.Request) string {
+	scheme := r.Header.Get("X-Forwarded-Proto")
+	if scheme == "" {
+		if r.TLS != nil {
+			scheme = "https"
+		} else {
+			scheme = "http"
+		}
+	}
+	host := r.Header.Get("X-Forwarded-Host")
+	if host == "" {
+		host = r.Host
+	}
+	return scheme + "://" + host
+}
+
+func publicBaseURLFromContext(ctx context.Context) string {
+	s, _ := ctx.Value(publicBaseURLKey{}).(string)
+	return s
 }
 
 // corsMiddleware adds CORS headers so browser-based MCP clients (Inspector, web apps)
@@ -324,7 +443,10 @@ func (s *Server) ServeSSE(ctx context.Context, port int) error {
 	addr := fmt.Sprintf(":%d", port)
 	baseURL := s.baseURL(addr)
 
-	sseSrv := mcpgo.NewSSEServer(s.mcp, mcpgo.WithBaseURL(baseURL))
+	sseSrv := mcpgo.NewSSEServer(s.mcp,
+		mcpgo.WithBaseURL(baseURL),
+		mcpgo.WithSSEContextFunc(mcpContextFunc),
+	)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler())
@@ -347,6 +469,27 @@ func (s *Server) ServeSSE(ctx context.Context, port int) error {
 	return s.listenAndServe(httpSrv)
 }
 
+type HTTPAuth interface {
+	Wrap(next http.Handler) http.Handler
+	Register(mux *http.ServeMux)
+	Start(ctx context.Context)
+}
+
+func (s *Server) ProxyHTTPAuth(m *infrastructure.ProxyAuthManager) HTTPAuth {
+	return proxyAuth{s: s, m: m}
+}
+
+type proxyAuth struct {
+	s *Server
+	m *infrastructure.ProxyAuthManager
+}
+
+func (p proxyAuth) Wrap(next http.Handler) http.Handler {
+	return p.m.ProxyAuthMiddleware()(p.s.injectCredentials(next))
+}
+func (p proxyAuth) Register(mux *http.ServeMux) { registerOAuthEndpoints(mux, p.m) }
+func (p proxyAuth) Start(ctx context.Context)   { startCacheCleanup(ctx, p.m) }
+
 // registerOAuthEndpoints adds the OAuth 2.0 discovery and flow endpoints to mux (no auth).
 func registerOAuthEndpoints(mux *http.ServeMux, authManager *infrastructure.ProxyAuthManager) {
 	if h := authManager.OAuthProtectedResourceHandler(); h != nil {
@@ -360,6 +503,9 @@ func registerOAuthEndpoints(mux *http.ServeMux, authManager *infrastructure.Prox
 	}
 	if h := authManager.OAuthTokenHandler(); h != nil {
 		mux.HandleFunc("/token", h)
+	}
+	if h := authManager.OAuthRegisterHandler(); h != nil {
+		mux.HandleFunc("/register", h)
 	}
 }
 
@@ -379,8 +525,7 @@ func startCacheCleanup(ctx context.Context, authManager *infrastructure.ProxyAut
 	}()
 }
 
-// ServeSSEWithAuth runs the MCP server over SSE transport with proxy authentication middleware.
-func (s *Server) ServeSSEWithAuth(ctx context.Context, port int, authManager *infrastructure.ProxyAuthManager) error {
+func (s *Server) ServeSSEWithAuth(ctx context.Context, port int, authManager HTTPAuth) error {
 	addr := fmt.Sprintf(":%d", port)
 	baseURL := os.Getenv("GREEN_API_BASE_URL")
 	if baseURL == "" {
@@ -397,10 +542,10 @@ func (s *Server) ServeSSEWithAuth(ctx context.Context, port int, authManager *in
 	mux.HandleFunc("/healthz", healthHandler())
 	mux.HandleFunc("/favicon.ico", faviconHandler())
 	mux.HandleFunc("/favicon.png", faviconHandler())
-	registerOAuthEndpoints(mux, authManager)
+	authManager.Register(mux)
 
-	auth := authManager.ProxyAuthMiddleware()
-	mux.Handle("/", auth(s.injectCredentials(sseSrv)))
+	auth := authManager.Wrap
+	mux.Handle("/", auth(sseSrv))
 
 	httpSrv := &http.Server{Addr: addr, Handler: corsMiddleware(mux)}
 
@@ -408,24 +553,16 @@ func (s *Server) ServeSSEWithAuth(ctx context.Context, port int, authManager *in
 		<-ctx.Done()
 		_ = httpSrv.Shutdown(context.Background())
 	}()
-	startCacheCleanup(ctx, authManager)
+	authManager.Start(ctx)
 
 	return s.listenAndServe(httpSrv)
 }
 
-// injectCredentials wraps a handler with credential injection from the request context.
-// Credentials are removed from the store when a GET connection closes (SSE/stream),
-// but kept alive during short-lived POST tool calls.
 func (s *Server) injectCredentials(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		creds, ok := infrastructure.GetCredentialsFromContext(r.Context())
-		if !ok {
+		if _, ok := infrastructure.GetCredentialsFromContext(r.Context()); !ok {
 			http.Error(w, "No credentials in context", http.StatusInternalServerError)
 			return
-		}
-		s.credentials.AddInstance(creds)
-		if r.Method == http.MethodGet {
-			defer s.credentials.RemoveInstance(creds.InstanceID)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -439,6 +576,7 @@ func (s *Server) ServeStreamableHTTP(ctx context.Context, port int) error {
 
 	streamSrv := mcpgo.NewStreamableHTTPServer(s.mcp,
 		mcpgo.WithStateLess(false),
+		mcpgo.WithHTTPContextFunc(mcpContextFunc),
 	)
 
 	mux := http.NewServeMux()
@@ -490,14 +628,14 @@ func (s *Server) listenAndServe(srv *http.Server) error {
 	return nil
 }
 
-// ServeStreamableHTTPWithAuth runs the MCP server over Streamable HTTP transport with proxy
+// ServeStreamableHTTPWithAuth runs the MCP server over Streamable HTTP transport with
 // authentication middleware. Endpoint: POST/GET /mcp.
 // Claude.ai connectors and other MCP 2025-03-26 clients use this transport.
-func (s *Server) ServeStreamableHTTPWithAuth(ctx context.Context, port int, authManager *infrastructure.ProxyAuthManager) error {
+func (s *Server) ServeStreamableHTTPWithAuth(ctx context.Context, port int, authManager HTTPAuth) error {
 	addr := fmt.Sprintf(":%d", port)
 
 	streamSrv := mcpgo.NewStreamableHTTPServer(s.mcp,
-		mcpgo.WithStateLess(false),
+		mcpgo.WithStateLess(s.stateless),
 		mcpgo.WithHTTPContextFunc(mcpContextFunc),
 	)
 
@@ -507,10 +645,10 @@ func (s *Server) ServeStreamableHTTPWithAuth(ctx context.Context, port int, auth
 	mux.HandleFunc("/favicon.ico", faviconHandler())
 	mux.HandleFunc("/favicon.png", faviconHandler())
 	mux.HandleFunc("/", rootRedirectHandler())
-	registerOAuthEndpoints(mux, authManager)
+	authManager.Register(mux)
 
-	auth := authManager.ProxyAuthMiddleware()
-	mux.Handle("/mcp", auth(s.injectCredentials(streamSrv)))
+	auth := authManager.Wrap
+	mux.Handle("/mcp", auth(streamSrv))
 
 	httpSrv := &http.Server{Addr: addr, Handler: corsMiddleware(mux)}
 
@@ -519,15 +657,15 @@ func (s *Server) ServeStreamableHTTPWithAuth(ctx context.Context, port int, auth
 		_ = streamSrv.Shutdown(context.Background())
 		_ = httpSrv.Shutdown(context.Background())
 	}()
-	startCacheCleanup(ctx, authManager)
+	authManager.Start(ctx)
 
 	return s.listenAndServe(httpSrv)
 }
 
 // ServeHybridWithAuth runs both SSE (/sse, /message) and Streamable HTTP (/mcp) transports
-// on the same port with proxy authentication middleware.
+// on the same port with authentication middleware.
 // Use this when you need to support both legacy SSE clients and new MCP 2025-03-26 clients.
-func (s *Server) ServeHybridWithAuth(ctx context.Context, port int, authManager *infrastructure.ProxyAuthManager) error {
+func (s *Server) ServeHybridWithAuth(ctx context.Context, port int, authManager HTTPAuth) error {
 	addr := fmt.Sprintf(":%d", port)
 	baseURL := os.Getenv("GREEN_API_BASE_URL")
 	if baseURL == "" {
@@ -549,16 +687,16 @@ func (s *Server) ServeHybridWithAuth(ctx context.Context, port int, authManager 
 	mux.HandleFunc("/favicon.ico", faviconHandler())
 	mux.HandleFunc("/favicon.png", faviconHandler())
 	mux.HandleFunc("/", rootRedirectHandler())
-	registerOAuthEndpoints(mux, authManager)
+	authManager.Register(mux)
 
-	auth := authManager.ProxyAuthMiddleware()
+	auth := authManager.Wrap
 
 	// Legacy SSE transport: /sse (stream) + /message (tool calls)
-	mux.Handle("/sse", auth(s.injectCredentials(sseSrv)))
-	mux.Handle("/message", auth(s.injectCredentials(sseSrv)))
+	mux.Handle("/sse", auth(sseSrv))
+	mux.Handle("/message", auth(sseSrv))
 
 	// Streamable HTTP transport (MCP 2025-03-26): /mcp
-	mux.Handle("/mcp", auth(s.injectCredentials(streamSrv)))
+	mux.Handle("/mcp", auth(streamSrv))
 
 	httpSrv := &http.Server{Addr: addr, Handler: corsMiddleware(mux)}
 
@@ -568,7 +706,7 @@ func (s *Server) ServeHybridWithAuth(ctx context.Context, port int, authManager 
 		_ = streamSrv.Shutdown(context.Background())
 		_ = httpSrv.Shutdown(context.Background())
 	}()
-	startCacheCleanup(ctx, authManager)
+	authManager.Start(ctx)
 
 	return s.listenAndServe(httpSrv)
 }

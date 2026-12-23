@@ -5,6 +5,7 @@ package greenapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -16,6 +17,7 @@ import (
 type APIError struct {
 	StatusCode int
 	Body       string
+	hints      Hints
 }
 
 func (e *APIError) Error() string {
@@ -24,6 +26,9 @@ func (e *APIError) Error() string {
 	switch {
 	case e.StatusCode == 401:
 		hint := "verify your Instance ID and API Token, or use whatsapp_connect to re-authorize"
+		if e.hints.Auth != "" {
+			hint = e.hints.Auth
+		}
 		if msg != "" {
 			return fmt.Sprintf("authentication error (HTTP 401): %s — %s", msg, hint)
 		}
@@ -31,6 +36,9 @@ func (e *APIError) Error() string {
 
 	case e.StatusCode == 403:
 		hint := "check authorization status with whatsapp_get_state; if not authorized, scan the QR code with whatsapp_get_qr"
+		if e.hints.State != "" {
+			hint = e.hints.State
+		}
 		if msg != "" {
 			return fmt.Sprintf("access denied (HTTP 403): %s — %s", msg, hint)
 		}
@@ -59,6 +67,14 @@ func (e *APIError) Error() string {
 	}
 }
 
+func (e *APIError) HTTPStatus() int {
+	return e.StatusCode
+}
+
+func (e *APIError) Message() string {
+	return parseErrorMessage(e.Body)
+}
+
 // parseErrorMessage extracts a human-readable message from a Green API JSON error body.
 // Green API typically uses {"error": "..."}, {"message": "..."}, or similar.
 func parseErrorMessage(body string) string {
@@ -79,22 +95,33 @@ func parseErrorMessage(body string) string {
 			return s
 		}
 	}
+	for _, key := range []string{"correspondentsStatus", "invokeStatus"} {
+		if nested, ok := v[key].(map[string]interface{}); ok {
+			if s, ok := nested["description"].(string); ok && s != "" {
+				return s
+			}
+		}
+	}
 	return ""
 }
 
-// maskURL removes the API token (last path segment) from a Green API URL so it can
-// be safely included in error messages and logs.
-// URL format: {base}/waInstance{id}/{method}/{token}
-func maskURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return "[url]"
+func newAPIError(status int, body []byte, token string) *APIError {
+	return &APIError{StatusCode: status, Body: redact(string(body), token)}
+}
+
+var errRequestNotBuilt = errors.New("GREEN-API request could not be built (check the instance API URL)")
+
+func requestFailed(err error, token string) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
 	}
-	parts := strings.Split(strings.TrimRight(u.Path, "/"), "/")
-	if len(parts) >= 2 {
-		// Replace last segment (token) with "***"
-		parts[len(parts)-1] = "***"
-		u.Path = strings.Join(parts, "/")
+	return errors.New("GREEN-API request failed: " + redact(err.Error(), token))
+}
+
+func redact(text, token string) string {
+	if token == "" {
+		return text
 	}
-	return u.String()
+	return strings.ReplaceAll(text, token, "***")
 }

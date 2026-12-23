@@ -10,7 +10,7 @@ cd green-api-mcp-gateway
 make lint test build
 ```
 
-Requires Go 1.25+ and `golangci-lint`.
+Requires Go 1.26+ and `golangci-lint`.
 
 ## Pull requests
 

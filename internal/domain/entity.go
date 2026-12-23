@@ -5,13 +5,24 @@
 // Following clean architecture principles: domain has zero external dependencies.
 package domain
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // InstanceCredentials holds credentials for a single Green API instance.
 type InstanceCredentials struct {
 	InstanceID uint64
 	APIToken   string
 	APIURL     string // e.g. https://api.p03.green-api.com
+}
+
+const MaxInstanceID = 1 << 53
+
+type AttachedInstance struct {
+	InstanceID uint64
+	APIURL     string
+	AttachedAt time.Time
 }
 
 // ─── Messaging ────────────────────────────────────────────────────────────────

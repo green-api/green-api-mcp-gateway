@@ -5,15 +5,24 @@ package greenapi_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/green-api/green-api-mcp-gateway/internal/domain"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/greenapi"
+	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/instancestore"
 	"github.com/green-api/green-api-mcp-gateway/internal/infrastructure/monitoring"
+	"github.com/redis/go-redis/v9"
 )
 
 const testInstanceID uint64 = 1234567890
@@ -558,5 +567,279 @@ func TestClient_SendMessage_RequestBody(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
+	}
+}
+
+func TestClient_ContextCredentials_UsedWithoutStore(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_, _ = w.Write([]byte(`{"stateInstance":"authorized"}`))
+	}))
+	defer srv.Close()
+
+	client := greenapi.NewClient(infrastructure.NewCredentialManager(), monitoring.NoopMetricsProvider{}, nil)
+	ctx := infrastructure.WithCredentials(context.Background(), &domain.InstanceCredentials{
+		InstanceID: testInstanceID,
+		APIToken:   "ctx-token",
+		APIURL:     srv.URL,
+	})
+
+	if _, err := client.GetStateInstance(ctx, testInstanceID); err != nil {
+		t.Fatalf("GetStateInstance: %v", err)
+	}
+	if !strings.HasSuffix(gotPath, "/getStateInstance/ctx-token") {
+		t.Fatalf("request path = %q, want context token", gotPath)
+	}
+}
+
+func TestClient_ContextCredentials_CannotReachAnotherInstance(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"stateInstance":"authorized"}`))
+	}))
+	defer srv.Close()
+
+	store := infrastructure.NewCredentialManager()
+	store.AddInstance(&domain.InstanceCredentials{InstanceID: 99999, APIToken: "other-users-token", APIURL: srv.URL})
+	client := greenapi.NewClient(store, monitoring.NoopMetricsProvider{}, nil)
+	ctx := infrastructure.WithCredentials(context.Background(), &domain.InstanceCredentials{
+		InstanceID: testInstanceID,
+		APIToken:   "ctx-token",
+		APIURL:     "http://unused",
+	})
+
+	if _, err := client.GetStateInstance(ctx, 99999); err == nil {
+		t.Fatal("expected error: a signed-in session must not reach another instance")
+	}
+	if hits != 0 {
+		t.Errorf("another user's stored token was used %d times", hits)
+	}
+}
+
+func TestSignedInUserUsesOnlyTheirAttachedInstances(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(`{"stateInstance":"authorized"}`))
+	}))
+	defer srv.Close()
+
+	shared := infrastructure.NewCredentialManager()
+	shared.AddInstance(&domain.InstanceCredentials{InstanceID: 2002, APIToken: "config-token", APIURL: srv.URL})
+	sealer, _ := instancestore.ParseKeys("k1:" + base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	store := instancestore.New(redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()}), sealer)
+	ctx := context.Background()
+	_ = store.Put(ctx, "user-a", &domain.InstanceCredentials{InstanceID: 1001, APIToken: "a-token", APIURL: srv.URL})
+
+	client := greenapi.NewClient(shared, monitoring.NoopMetricsProvider{}, nil)
+	userA := infrastructure.WithUser(ctx, infrastructure.Principal{Subject: "user-a", SessionID: "s"}, store)
+	userB := infrastructure.WithUser(ctx, infrastructure.Principal{Subject: "user-b", SessionID: "s"}, store)
+
+	if _, err := client.GetMethod(userA, 1001, domain.MethodGetStateInstance); err != nil {
+		t.Fatalf("own instance: %v", err)
+	}
+	if len(paths) != 1 || !strings.HasSuffix(paths[0], "/waInstance1001/getStateInstance/a-token") {
+		t.Fatalf("called %v", paths)
+	}
+	for name, tc := range map[string]struct {
+		ctx context.Context
+		id  uint64
+	}{"config instance": {userA, 2002}, "another user's instance": {userB, 1001}} {
+		if _, err := client.GetMethod(tc.ctx, tc.id, domain.MethodGetStateInstance); !errors.Is(err, domain.ErrInstanceNotAttached) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if len(paths) != 1 {
+		t.Fatalf("refused calls reached GREEN-API: %v", paths)
+	}
+	if _, err := client.GetMethod(ctx, 2002, domain.MethodGetStateInstance); err != nil {
+		t.Fatalf("config mode: %v", err)
+	}
+}
+
+const leakToken = "dummySecret4f8c19ab"
+
+func newTestClient() *greenapi.Client {
+	return greenapi.NewClient(infrastructure.NewCredentialManager(), monitoring.NoopMetricsProvider{}, nil)
+}
+
+func allCalls(client *greenapi.Client, apiURL string) map[string]func() error {
+	creds := &domain.InstanceCredentials{InstanceID: 1001, APIToken: leakToken, APIURL: apiURL}
+	ctx := infrastructure.WithCredentials(context.Background(), creds)
+	return map[string]func() error{
+		"GET": func() error { _, err := client.GetMethod(ctx, 1001, domain.MethodGetStateInstance); return err },
+		"POST": func() error {
+			_, err := client.CallMethod(ctx, 1001, "sendMessage", map[string]string{"chatId": "1@c.us"})
+			return err
+		},
+		"multipart": func() error {
+			_, err := client.SendFileByUpload(ctx, 1001, "1@c.us", "", "a.txt", []byte("x"))
+			return err
+		},
+		"upload": func() error { _, err := client.UploadFile(ctx, 1001, "a.txt", []byte("x")); return err },
+		"DELETE": func() error { return client.DeleteNotification(ctx, 1001, 7) },
+	}
+}
+
+func TestErrorsNeverQuoteTheAPIToken(t *testing.T) {
+	drop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer drop.Close()
+	echoPage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Cannot "+r.Method+" "+r.URL.Path, http.StatusBadGateway)
+	}))
+	defer echoPage.Close()
+	echoJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"bad path ` + r.URL.Path + `"}`))
+	}))
+	defer echoJSON.Close()
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	refused := "http://" + ln.Addr().String()
+	_ = ln.Close()
+
+	client := newTestClient()
+	for name, tc := range map[string]struct{ base, want string }{
+		"dropped connection":          {drop.URL, "GREEN-API request failed: "},
+		"connection refused":          {refused, "GREEN-API request failed: "},
+		"plain-text page echoes path": {echoPage.URL, "/***"},
+		"JSON error echoes path":      {echoJSON.URL, "HTTP 400): bad path /waInstance1001/"},
+		"URL that cannot be parsed":   {"http://[::1" + leakToken, "could not be built"},
+	} {
+		for call, fn := range allCalls(client, tc.base) {
+			err := fn()
+			if err == nil {
+				t.Fatalf("%s, %s: no error", name, call)
+			}
+			if text := err.Error(); strings.Contains(text, leakToken) || !strings.Contains(text, tc.want) {
+				t.Errorf("%s, %s: %q (want %q, without the token)", name, call, text, tc.want)
+			}
+		}
+	}
+}
+
+func TestFailedRequestsKeepTheirCause(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }))
+	defer slow.Close()
+	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer untrusted.Close()
+	timeout, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	for name, tc := range map[string]struct {
+		ctx        context.Context
+		base, want string
+	}{
+		"DNS":     {context.Background(), "http://unknown-host.invalid", "no such host"},
+		"TLS":     {context.Background(), untrusted.URL, "certificate"},
+		"timeout": {timeout, slow.URL, "deadline exceeded"},
+	} {
+		creds := &domain.InstanceCredentials{InstanceID: 1001, APIToken: leakToken, APIURL: tc.base}
+		_, err := newTestClient().GetMethod(infrastructure.WithCredentials(tc.ctx, creds), 1001, domain.MethodGetStateInstance)
+		if err == nil || !strings.Contains(err.Error(), "GREEN-API request failed: ") || !strings.Contains(err.Error(), tc.want) ||
+			strings.Contains(err.Error(), leakToken) || strings.Contains(err.Error(), "waInstance") {
+			t.Errorf("%s: %v (want %q)", name, err, tc.want)
+		}
+	}
+}
+
+func TestSuccessfulAnswersPassUnchanged(t *testing.T) {
+	history := `[{"type":"outgoing","textMessage":"my token is ` + leakToken + `"}]`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(history))
+	}))
+	defer srv.Close()
+	ctx := infrastructure.WithCredentials(context.Background(), &domain.InstanceCredentials{InstanceID: 1001, APIToken: leakToken, APIURL: srv.URL})
+	got, err := newTestClient().CallMethod(ctx, 1001, "getChatHistory", map[string]any{"chatId": "1@c.us", "count": 10})
+	if err != nil || string(got) != history {
+		t.Fatalf("history: %v %s", err, got)
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var reached atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
+	defer elsewhere.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+	client := newTestClient()
+	client.RefuseRedirects()
+	for call, fn := range allCalls(client, redirect.URL) {
+		err := fn()
+		if err == nil || !strings.Contains(err.Error(), "unexpected redirect (HTTP 307)") || strings.Contains(err.Error(), leakToken) {
+			t.Errorf("%s: %v", call, err)
+		}
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("the redirect target was reached %d times", n)
+	}
+	if _, err := newTestClient().GetMethod(infrastructure.WithCredentials(context.Background(),
+		&domain.InstanceCredentials{InstanceID: 1001, APIToken: leakToken, APIURL: redirect.URL}), 1001, domain.MethodGetStateInstance); err != nil || reached.Load() != 1 {
+		t.Fatalf("other modes no longer follow redirects: %v, reached %d", err, reached.Load())
+	}
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte(`{"stateInstance":"authorized"}`))
+	}))
+	defer final.Close()
+	ctx := infrastructure.WithCredentials(context.Background(), &domain.InstanceCredentials{InstanceID: 1001, APIToken: leakToken, APIURL: final.URL})
+	if got, err := newTestClient().GetMethod(ctx, 1001, domain.MethodGetStateInstance); err != nil || !strings.Contains(string(got), "authorized") {
+		t.Fatalf("other modes, final 302: %v %s", err, got)
+	}
+	if _, err := client.GetMethod(ctx, 1001, domain.MethodGetStateInstance); err == nil || !strings.Contains(err.Error(), "unexpected redirect (HTTP 302)") {
+		t.Fatalf("keycloak mode, final 302: %v", err)
+	}
+}
+
+func TestBusinessErrorsKeepTheirMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"Outgoing calls are not allowed"}`))
+	}))
+	defer srv.Close()
+	err := allCalls(newTestClient(), srv.URL)["POST"]()
+	var apiErr *greenapi.APIError
+	if !errors.As(err, &apiErr) || apiErr.Message() != "Outgoing calls are not allowed" || !strings.Contains(err.Error(), "Outgoing calls are not allowed") {
+		t.Fatalf("business message lost: %v", err)
+	}
+	for body, want := range map[string]string{
+		"chatId is invalid":                       "chatId is invalid",
+		`{"error":"line one\nline two"}`:          "line one\nline two",
+		`{"message":"Validation failed: chatId"}`: "Validation failed: chatId",
+	} {
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(body))
+		}))
+		if err := allCalls(newTestClient(), plain.URL)["GET"](); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", body, err)
+		}
+		plain.Close()
+	}
+}
+
+func TestRequireSignedInUserFailsClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"stateInstance":"authorized"}`))
+	}))
+	defer srv.Close()
+	shared := infrastructure.NewCredentialManager()
+	shared.AddInstance(&domain.InstanceCredentials{InstanceID: 2002, APIToken: "config-token", APIURL: srv.URL})
+	client := greenapi.NewClient(shared, monitoring.NoopMetricsProvider{}, nil)
+	client.RequireSignedInUser()
+
+	if _, err := client.GetMethod(context.Background(), 2002, domain.MethodGetStateInstance); err == nil ||
+		errors.Is(err, domain.ErrInstanceNotFound) || !strings.Contains(err.Error(), "signed-in") {
+		t.Fatalf("shared store answered a call without a user: %v", err)
+	}
+	explicit := infrastructure.WithCredentials(context.Background(), &domain.InstanceCredentials{InstanceID: 3003, APIToken: "t", APIURL: srv.URL})
+	if _, err := client.GetStateInstance(explicit, 3003); err != nil {
+		t.Fatalf("explicit credentials: %v", err)
 	}
 }

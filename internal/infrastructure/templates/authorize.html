@@ -67,6 +67,7 @@ button[type=submit]:disabled{background:#3a9400;opacity:.8;cursor:not-allowed}
 
   <h1>Connect your account</h1>
   <p class="sub">Authorize access to your GREEN-API instance.</p>
+  {{if .RedirectHost}}<p class="sub">Access will be granted to <strong>{{.RedirectHost}}</strong>. Continue only if you started this connection there.</p>{{end}}
 
   <div class="steps" id="steps">
     <div class="steps-title">How to get your credentials</div>
